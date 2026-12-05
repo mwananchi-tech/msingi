@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
@@ -6,8 +7,8 @@ use scraper::{ElementRef, Html, Selector, error::SelectorErrorKind};
 
 use super::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
-    BillTrackerPage, HansardListing, HansardListingKind, House, Member, MemberProfile,
-    ParliamentaryActivity, StandingEnd, VoteRecord,
+    BillTrackerPage, HansardListing, HansardListingKind, HansardSitting, House, Member,
+    MemberProfile, ParliamentaryActivity, StandingEnd, VoteRecord,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -497,6 +498,9 @@ pub struct HansardPageIdentity {
     pub session_type: String,
     pub summary: Option<String>,
     pub sentiment: Option<String>,
+    /// Profile links the page puts on speakers' printed names, keyed by
+    /// [`speaker_link_key`]. The PDF transcript carries none.
+    pub speaker_links: HashMap<String, String>,
 }
 
 pub fn parse_hansard_page_identity(html: &str) -> Result<HansardPageIdentity, ParseError> {
@@ -543,7 +547,87 @@ pub fn parse_hansard_page_identity(html: &str) -> Result<HansardPageIdentity, Pa
         session_type,
         summary,
         sentiment,
+        speaker_links: parse_speaker_profile_links(html)?,
     })
+}
+
+/// The key a printed speaker name is matched on between mzalendo's page and
+/// the PDF: lowercase, curly quotes made straight, full stops dropped and
+/// whitespace collapsed, so "Hon. Alice Ng’ang’a (Thika Town, UDA)" and
+/// "Hon Alice Ng'ang'a  (Thika Town, UDA):" agree.
+pub fn speaker_link_key(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '`' => '\'',
+            '.' => ' ',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    normalize_whitespace(&cleaned)
+        .trim_end_matches([':', ' '])
+        .to_owned()
+}
+
+/// Profile links mzalendo puts on speakers' printed names
+/// (`div.contributor-name > a`), keyed by [`speaker_link_key`]. A name
+/// linked to two different profiles on one page is left out rather than
+/// guessed.
+pub fn parse_speaker_profile_links(html: &str) -> Result<HashMap<String, String>, ParseError> {
+    let document = Html::parse_document(html);
+    let selector = Selector::parse("div.contributor-name a[href]")?;
+    let mut links: HashMap<String, Option<String>> = HashMap::new();
+    for anchor in document.select(&selector) {
+        let Some(href) = anchor.value().attr("href") else {
+            continue;
+        };
+        if href.starts_with('#') || href.is_empty() {
+            continue;
+        }
+        let key = speaker_link_key(&elem_text(anchor));
+        if key.is_empty() {
+            continue;
+        }
+        links
+            .entry(key)
+            .and_modify(|existing| {
+                if existing.as_deref() != Some(href) {
+                    *existing = None;
+                }
+            })
+            .or_insert_with(|| Some(href.to_owned()));
+    }
+    Ok(links
+        .into_iter()
+        .filter_map(|(key, href)| href.map(|href| (key, href)))
+        .collect())
+}
+
+/// Give each contribution without a profile link the link mzalendo's page
+/// puts on the same printed name. Returns how many contributions gained one.
+pub fn apply_speaker_links(sitting: &mut HansardSitting, links: &HashMap<String, String>) -> usize {
+    if links.is_empty() {
+        return 0;
+    }
+    let mut applied = 0;
+    let contributions = sitting.sections.iter_mut().flat_map(|section| {
+        section.contributions.iter_mut().chain(
+            section
+                .subsections
+                .iter_mut()
+                .flat_map(|subsection| subsection.contributions.iter_mut()),
+        )
+    });
+    for contribution in contributions {
+        if contribution.speaker_url.is_some() {
+            continue;
+        }
+        if let Some(href) = links.get(&speaker_link_key(&contribution.speaker_name)) {
+            contribution.speaker_url = Some(href.clone());
+            applied += 1;
+        }
+    }
+    applied
 }
 
 fn parse_doc_summary(element: ElementRef<'_>) -> (Option<String>, Option<String>) {
@@ -1452,6 +1536,98 @@ mod tests {
         assert_eq!(identity.session_type, "");
         assert_eq!(identity.summary.as_deref(), Some("Debate summary."));
         assert_eq!(identity.sentiment.as_deref(), Some("Constructive."));
+    }
+
+    #[test]
+    fn speaker_link_key_ignores_quotes_stops_spacing_and_colons() {
+        assert_eq!(
+            speaker_link_key("Hon. Alice Ng\u{2019}ang\u{2019}a (Thika Town, UDA)"),
+            speaker_link_key("Hon Alice Ng'ang'a  (Thika Town, UDA):")
+        );
+        assert_ne!(
+            speaker_link_key("Hon. Alice Ng'ang'a (Thika Town, UDA)"),
+            speaker_link_key("Hon. Alice Wahome (Kandara, UDA)")
+        );
+    }
+
+    #[test]
+    fn parses_speaker_profile_links_from_a_sitting_page() {
+        let html =
+            fs::read_to_string("fixtures/current/national_assembly_hansard_sitting_new_format")
+                .expect("Failed to read fixture");
+        let links = parse_speaker_profile_links(&html).unwrap();
+        // 43 printed names, two of them spellings of the same one.
+        assert_eq!(links.len(), 42);
+        assert_eq!(
+            links
+                .get(&speaker_link_key("Hon. George Murugara (Tharaka, UDA)"))
+                .map(String::as_str),
+            Some("/mps-performance/national-assembly/13th-parliament/george-gitonga-murugara/")
+        );
+    }
+
+    #[test]
+    fn leaves_out_names_linked_to_two_profiles_and_in_page_anchors() {
+        let html = r##"
+            <div class="contributor-name"><a href="/mps-performance/na/13th/abdi-ali/">Hon. Abdi Ali Abdi (Ijara, NAP-K)</a></div>
+            <div class="contributor-name"><a href="/mps-performance/na/13th/yusuf-hassan-abdi/">Hon. Abdi Ali Abdi (Ijara, NAP-K)</a></div>
+            <div class="contributor-name"><a href="#chunk-1">Hon. Speaker</a></div>
+            <div class="contributor-name"><a href="/mps-performance/na/13th/nganga-alice-wambui/">Hon. Alice Ng'ang'a (Thika Town, UDA)</a></div>
+        "##;
+        let links = parse_speaker_profile_links(html).unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(links.contains_key(&speaker_link_key("Hon. Alice Ng'ang'a (Thika Town, UDA)")));
+    }
+
+    #[test]
+    fn applies_page_links_to_pdf_contributions_with_the_same_printed_name() {
+        use super::super::types::{Contribution, HansardSection, HansardSubsection};
+        let contribution = |name: &str, url: Option<&str>| Contribution {
+            speaker_name: name.to_owned(),
+            speaker_url: url.map(str::to_owned),
+            content: "Thank you.".to_owned(),
+            procedural_notes: Vec::new(),
+        };
+        let mut sitting = HansardSitting {
+            house: House::NationalAssembly,
+            date: NaiveDate::from_ymd_opt(2024, 12, 3).unwrap(),
+            day_of_week: "Tuesday".to_owned(),
+            session_type: "Afternoon Sitting".to_owned(),
+            time: None,
+            summary: None,
+            sentiment: None,
+            pdf_url: None,
+            sections: vec![HansardSection {
+                section_type: "BILLS".to_owned(),
+                contributions: vec![contribution("Hon. Speaker", None)],
+                subsections: vec![HansardSubsection {
+                    title: "The Persons with Disabilities Bill".to_owned(),
+                    contributions: vec![
+                        contribution("Hon. Alice Ng\u{2019}ang\u{2019}a (Thika Town, UDA)", None),
+                        contribution("Hon. Peter Kaluma (Homa Bay Town, ODM)", Some("/kept/")),
+                    ],
+                }],
+            }],
+        };
+        let links = HashMap::from([
+            (
+                speaker_link_key("Hon. Alice Ng'ang'a (Thika Town, UDA)"),
+                "/mps-performance/na/13th/nganga-alice-wambui/".to_owned(),
+            ),
+            (
+                speaker_link_key("Hon. Peter Kaluma (Homa Bay Town, ODM)"),
+                "/replaced/".to_owned(),
+            ),
+        ]);
+
+        assert_eq!(apply_speaker_links(&mut sitting, &links), 1);
+        let bill = &sitting.sections[0].subsections[0].contributions;
+        assert_eq!(
+            bill[0].speaker_url.as_deref(),
+            Some("/mps-performance/na/13th/nganga-alice-wambui/")
+        );
+        assert_eq!(bill[1].speaker_url.as_deref(), Some("/kept/"));
+        assert_eq!(sitting.sections[0].contributions[0].speaker_url, None);
     }
 
     #[test]
