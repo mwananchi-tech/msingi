@@ -313,6 +313,7 @@ impl EnrichCmd {
             EnrichTarget::BillStages => self.run_bill_stages(pipeline).await,
             EnrichTarget::BillDocuments => self.run_bill_documents(pipeline).await,
             EnrichTarget::BillNames => self.run_bill_names(pipeline).await,
+            EnrichTarget::SpeakerLinks => self.run_speaker_links(store).await,
             EnrichTarget::NewsFeeds => {
                 if !self.collect_news_feeds(store, metrics).await {
                     process::exit(1);
@@ -1295,6 +1296,24 @@ impl EnrichCmd {
         );
     }
 
+    /// Check every speaker's member link against the seat printed with their
+    /// name, drop the links that contradict it, and link speakers again.
+    /// Member ingest does the same after importing the roster; this runs it
+    /// without a scrape. Needs no LLM.
+    async fn run_speaker_links(&self, store: &PostgresStore) {
+        match store
+            .link_speakers_to_members(SPEAKER_LINK_PARLIAMENT)
+            .await
+        {
+            Ok(linked) => log::info!("speaker links: {linked} speaker(s) linked"),
+            Err(error) => {
+                log::error!("speaker links failed: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Give bills the names they actually have and fold the duplicates those
     /// wrong names created. Needs no LLM.
     async fn run_bill_names(&self, pipeline: &IngestPipeline<PostgresStore>) {
@@ -1320,6 +1339,7 @@ enum EnrichTarget {
     BillNames,
     NewsFeeds,
     News,
+    SpeakerLinks,
 }
 
 impl Display for EnrichTarget {
@@ -1338,9 +1358,14 @@ impl Display for EnrichTarget {
             Self::BillNames => write!(f, "bill-names"),
             Self::NewsFeeds => write!(f, "news-feeds"),
             Self::News => write!(f, "news"),
+            Self::SpeakerLinks => write!(f, "speaker-links"),
         }
     }
 }
+
+/// The parliament whose members speakers are linked to, matching
+/// `ingest --parliament`'s default.
+const SPEAKER_LINK_PARLIAMENT: &str = "13th-parliament";
 
 /// HTTP client for news feeds and outlet homepages.
 fn news_client() -> reqwest::Client {

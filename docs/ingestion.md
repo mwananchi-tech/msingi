@@ -82,7 +82,7 @@ The result: a sitting's active projections always exactly match its latest succe
 
 ## Members
 
-- `ingest_members(parliament)`: fetches all members of both houses for a parliament from the **current** source only, upserts each as a canonical member plus a `member_sources` alias (external key = person slug, so legacy `/person/x` and current `/mps-performance/.../x` URLs resolve to one row), then runs two bulk operations: `link_speakers_to_members` (name-normalized matching: lowercase, whitespace-collapsed) and `link_bill_sponsors_to_members`.
+- `ingest_members(parliament)`: fetches all members of both houses for a parliament from the **current** source only, upserts each as a canonical member plus a `member_sources` alias (external key = person slug, so legacy `/person/x` and current `/mps-performance/.../x` URLs resolve to one row), then runs two bulk operations: `link_speakers_to_members` (profile links first, then name similarity, both checked against the seat printed with the speaker's name; see [Speaker links](enrichment.md#speaker-links-no-llm)) and `link_bill_sponsors_to_members`.
 - `ingest_member_profiles(concurrency)` (`--import-profiles`): fetches each stored member's profile page (photo, biography, party, positions, committees, speech statistics) and updates via COALESCE — existing values are never overwritten, so the pass is safely re-runnable.
 
 Both are audited in `ingestion_runs` under `mzalendo-current` with the same accounting rules as sittings.
