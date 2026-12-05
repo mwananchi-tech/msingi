@@ -1301,10 +1301,7 @@ impl EnrichCmd {
     /// Member ingest does the same after importing the roster; this runs it
     /// without a scrape. Needs no LLM.
     async fn run_speaker_links(&self, store: &PostgresStore) {
-        match store
-            .link_speakers_to_members(SPEAKER_LINK_PARLIAMENT)
-            .await
-        {
+        match store.link_speakers_to_members(None).await {
             Ok(linked) => log::info!("speaker links: {linked} speaker(s) linked"),
             Err(error) => {
                 log::error!("speaker links failed: {error}");
@@ -1362,10 +1359,6 @@ impl Display for EnrichTarget {
         }
     }
 }
-
-/// The parliament whose members speakers are linked to, matching
-/// `ingest --parliament`'s default.
-const SPEAKER_LINK_PARLIAMENT: &str = "13th-parliament";
 
 /// HTTP client for news feeds and outlet homepages.
 fn news_client() -> reqwest::Client {

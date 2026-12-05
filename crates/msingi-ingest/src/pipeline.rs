@@ -333,7 +333,7 @@ impl<S: DataStore> IngestPipeline<S> {
         }
         let mut linked = 0;
         if !self.dry_run && run.failed == 0 {
-            match self.store.link_speakers_to_members(parliament).await {
+            match self.store.link_speakers_to_members(Some(parliament)).await {
                 Ok(count) => linked = count,
                 Err(error) => run.operation_errors.push(error.to_string()),
             }

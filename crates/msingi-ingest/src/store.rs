@@ -480,7 +480,10 @@ pub trait DataStore: Send + Sync {
     async fn store_sitting_embedding(&self, sitting_id: Uuid, embedding: Vec<f32>) -> Result<()>;
 
     async fn upsert_member(&self, member: &MemberRecord) -> Result<Uuid>;
-    async fn link_speakers_to_members(&self, parliament: &str) -> Result<u64>;
+    /// Link speakers to members, first clearing links that contradict the
+    /// seat printed with the speaker's name. Name matches are limited to
+    /// `parliament`'s members, or drawn from every parliament's when `None`.
+    async fn link_speakers_to_members(&self, parliament: Option<&str>) -> Result<u64>;
     async fn link_bill_sponsors_to_members(&self) -> Result<u64>;
 
     /// Return all (id, url) pairs for stored members: used by the profile import pass.
