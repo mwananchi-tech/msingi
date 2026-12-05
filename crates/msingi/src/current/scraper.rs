@@ -151,6 +151,9 @@ impl WebScraper {
             }
             sitting.summary = identity.summary;
             sitting.sentiment = identity.sentiment;
+            // The PDF carries no profile links; mzalendo's page does.
+            let linked = super::parser::apply_speaker_links(&mut sitting, &identity.speaker_links);
+            log::debug!("Applied {linked} speaker profile links from the sitting page");
         }
         Ok(sitting)
     }
@@ -454,6 +457,7 @@ impl WebScraper {
             session_type: listing.session_type.clone(),
             summary: None,
             sentiment: None,
+            speaker_links: HashMap::new(),
         })
     }
 }
