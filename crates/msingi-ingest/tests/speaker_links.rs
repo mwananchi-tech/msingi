@@ -279,7 +279,10 @@ async fn repair_relinks_speakers_whose_seat_and_name_contradict_their_member() {
         .unwrap();
     }
 
-    store.link_speakers_to_members(PARLIAMENT).await.unwrap();
+    store
+        .link_speakers_to_members(Some(PARLIAMENT))
+        .await
+        .unwrap();
 
     assert_eq!(linked_member(&pool, alice_speaker).await, Some(alice));
     assert_eq!(linked_member(&pool, kaluma_speaker).await, Some(kaluma));
@@ -302,8 +305,9 @@ async fn repair_relinks_speakers_whose_seat_and_name_contradict_their_member() {
         );
     }
 
-    // A second pass finds nothing left to repair.
-    store.link_speakers_to_members(PARLIAMENT).await.unwrap();
+    // A second pass over every parliament, as the speaker-links target
+    // runs, finds nothing left to repair.
+    store.link_speakers_to_members(None).await.unwrap();
     assert_eq!(linked_member(&pool, alice_speaker).await, Some(alice));
     assert_eq!(linked_member(&pool, wahome_speaker).await, None);
 

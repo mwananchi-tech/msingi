@@ -2183,7 +2183,7 @@ impl DataStore for PostgresStore {
         Ok(())
     }
 
-    async fn link_speakers_to_members(&self, parliament: &str) -> Result<u64> {
+    async fn link_speakers_to_members(&self, parliament: Option<&str>) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
         let unlinked = Self::unlink_rejected_speakers_in_tx(&mut tx).await?;
         if unlinked > 0 {
@@ -2216,7 +2216,7 @@ impl DataStore for PostgresStore {
                 JOIN speaker_houses sh ON sh.speaker_id = sp.id
                 JOIN members m ON m.house = sh.house
                               AND m.parliament = sh.parliament
-                              AND m.parliament = $1
+                              AND ($1::TEXT IS NULL OR m.parliament = $1)
             ), ranked AS (
                 SELECT speaker_id, member_id, score,
                        row_number() OVER (PARTITION BY speaker_id ORDER BY score DESC) AS rank,
@@ -2251,10 +2251,10 @@ impl DataStore for PostgresStore {
                 UPDATE speakers sp
                 SET    member_id = m.id
                 FROM   members m
-                WHERE  m.parliament = $1
+                WHERE  ($1::TEXT IS NULL OR m.parliament = $1)
                   AND  m.house      = 'National Assembly'
                   AND  sp.member_id IS NULL
-                  AND  sp.parliament = $1
+                  AND  sp.parliament = m.parliament
                   AND  (
                          (m.role = 'Speaker'
                           AND sp.name ~* '^hon\.?\s+speaker$')
