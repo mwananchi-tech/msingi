@@ -57,6 +57,8 @@ const BILL_DOCUMENT_MIGRATION: &str = include_str!("../migrations/0026_bill_docu
 const BILL_NAME_MIGRATION: &str = include_str!("../migrations/0027_bill_name.sql");
 #[cfg(test)]
 const NEWS_MIGRATION: &str = include_str!("../migrations/0028_news.sql");
+#[cfg(test)]
+const SPEAKER_SEATS_MIGRATION: &str = include_str!("../migrations/0029_speaker_seats.sql");
 
 const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0001_init.sql"),
@@ -110,7 +112,10 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0026_bill_document.sql"),
     "\n",
     include_str!("../migrations/0027_bill_name.sql"),
+    "\n",
     include_str!("../migrations/0028_news.sql"),
+    "\n",
+    include_str!("../migrations/0029_speaker_seats.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -337,14 +342,18 @@ impl PostgresStore {
 
         let mut linked = 0;
         for (speaker_id, name, url) in speakers {
-            let member_id = if let Some(url) = url {
-                let identity = MemberSourceIdentity::from_observation(source, &url);
+            let mut member_id = None;
+            if let Some(url) = &url {
+                let identity = MemberSourceIdentity::from_observation(source, url);
                 let (data_source_id,): (Uuid,) =
                     sqlx::query_as("SELECT id FROM data_sources WHERE source_key = $1")
                         .persistent(false)
                         .bind(&identity.source_key)
                         .fetch_one(&mut **tx)
                         .await?;
+                // Mzalendo has linked speakers to the wrong profile, so a
+                // profile whose seat and name both disagree with the printed
+                // name is not trusted.
                 let candidates: Vec<(Uuid,)> = sqlx::query_as(
                     r#"
                     SELECT DISTINCT member_id
@@ -352,6 +361,7 @@ impl PostgresStore {
                     WHERE data_source_id = $1
                       AND (($2::TEXT IS NOT NULL AND external_key = $2)
                            OR normalized_url = $3)
+                      AND NOT speaker_link_rejected($4, true, member_id)
                     LIMIT 2
                     "#,
                 )
@@ -359,32 +369,34 @@ impl PostgresStore {
                 .bind(data_source_id)
                 .bind(identity.external_key.as_deref())
                 .bind(&identity.normalized_url)
+                .bind(&name)
                 .fetch_all(&mut **tx)
                 .await?;
-                match candidates.as_slice() {
-                    [(member_id,)] => Some(*member_id),
-                    _ => None,
+                if let [(candidate,)] = candidates.as_slice() {
+                    member_id = Some(*candidate);
                 }
-            } else if name.len() > 5 {
+            }
+            // Speakers without a profile link are matched by name. So are
+            // speakers whose link was rejected or found no member, when their
+            // name states a seat for the match to check against.
+            let match_by_name = member_id.is_none()
+                && name.len() > 5
+                && (url.is_none()
+                    || sqlx::query_scalar::<_, bool>("SELECT speaker_seat($1) IS NOT NULL")
+                        .persistent(false)
+                        .bind(&name)
+                        .fetch_one(&mut **tx)
+                        .await?);
+            if match_by_name {
                 let candidates: Vec<(Uuid, f64)> = sqlx::query_as(
                     r#"
-                    WITH cleaned AS (
-                        SELECT clean_speaker_name($1) AS name
-                    ), scored AS (
-                        SELECT m.id,
-                               greatest(
-                                   word_similarity(c.name, m.name),
-                                   similarity(c.name, m.name)
-                               )::FLOAT AS score
-                        FROM members m
-                        CROSS JOIN cleaned c
-                        JOIN sittings s ON s.id = $2
-                                       AND s.house = m.house
-                                       AND s.parliament = m.parliament
-                    )
-                    SELECT id, score
-                    FROM scored
-                    WHERE score >= 0.45
+                    SELECT m.id, speaker_name_score($1, m.name) AS score
+                    FROM members m
+                    JOIN sittings s ON s.id = $2
+                                   AND s.house = m.house
+                                   AND s.parliament = m.parliament
+                    WHERE speaker_name_score($1, m.name) >= 0.45
+                      AND NOT speaker_link_rejected($1, false, m.id)
                     ORDER BY score DESC
                     LIMIT 2
                     "#,
@@ -394,14 +406,12 @@ impl PostgresStore {
                 .bind(sitting_id)
                 .fetch_all(&mut **tx)
                 .await?;
-                match candidates.as_slice() {
+                member_id = match candidates.as_slice() {
                     [(member_id, _)] => Some(*member_id),
                     [(member_id, best), (_, second)] if best > second => Some(*member_id),
                     _ => None,
-                }
-            } else {
-                None
-            };
+                };
+            }
 
             if let Some(member_id) = member_id {
                 linked += sqlx::query(
@@ -419,10 +429,44 @@ impl PostgresStore {
         Ok(linked)
     }
 
-    async fn link_url_speakers_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
-        let observations: Vec<(Uuid, String, String)> = sqlx::query_as(
+    /// Clear speaker links that [`speaker_link_rejected`] now refuses: the
+    /// printed seat disagrees with the member's and the name does not vouch
+    /// for the link. Their speaker summaries name the wrong member, so they
+    /// are marked stale for the enricher to rewrite. Returns how many
+    /// speakers lost their link; the linking passes then relink them.
+    async fn unlink_rejected_speakers_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
+        let unlinked: Vec<Uuid> = sqlx::query_scalar(
             r#"
-            SELECT DISTINCT sp.id, ds.source_key, sp.url
+            UPDATE speakers
+            SET member_id = NULL
+            WHERE member_id IS NOT NULL
+              AND speaker_link_rejected(name, url IS NOT NULL, member_id)
+            RETURNING id
+            "#,
+        )
+        .persistent(false)
+        .fetch_all(&mut **tx)
+        .await?;
+        if unlinked.is_empty() {
+            return Ok(0);
+        }
+        for table in ["topic_speakers", "bill_mention_speakers"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET summary_stale_at = COALESCE(summary_stale_at, now()) \
+                 WHERE speaker_id = ANY($1) AND summary IS NOT NULL"
+            ))
+            .persistent(false)
+            .bind(&unlinked)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(unlinked.len() as u64)
+    }
+
+    async fn link_url_speakers_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
+        let observations: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT sp.id, sp.name, ds.source_key, sp.url
             FROM speakers sp
             JOIN sitting_speakers ss ON ss.speaker_id = sp.id AND ss.active
             JOIN sitting_sources sis ON sis.sitting_id = ss.sitting_id
@@ -435,7 +479,7 @@ impl PostgresStore {
         .await?;
 
         let mut candidates: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-        for (speaker_id, source_key, url) in observations {
+        for (speaker_id, name, source_key, url) in observations {
             let source = match source_key.as_str() {
                 "mzalendo-current" => msingi::DataSource::Current,
                 "mzalendo-archive" => msingi::DataSource::Archive,
@@ -450,12 +494,14 @@ impl PostgresStore {
                 WHERE ds.source_key = $1
                   AND (($2::TEXT IS NOT NULL AND ms.external_key = $2)
                        OR ms.normalized_url = $3)
+                  AND NOT speaker_link_rejected($4, true, ms.member_id)
                 "#,
             )
             .persistent(false)
             .bind(&identity.source_key)
             .bind(identity.external_key.as_deref())
             .bind(&identity.normalized_url)
+            .bind(&name)
             .fetch_all(&mut **tx)
             .await?;
             candidates
@@ -2139,10 +2185,16 @@ impl DataStore for PostgresStore {
 
     async fn link_speakers_to_members(&self, parliament: &str) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
+        let unlinked = Self::unlink_rejected_speakers_in_tx(&mut tx).await?;
+        if unlinked > 0 {
+            log::info!("Unlinked {unlinked} speakers whose seat and name contradict their member");
+        }
         let url_linked = Self::link_url_speakers_in_tx(&mut tx).await?;
 
-        // Historical URL-less rows can be disambiguated when every active appearance
-        // of that speaker is in the same house and parliament.
+        // Speakers without a profile link, or whose link was rejected or
+        // found no member, are matched by name when every active appearance
+        // is in the same house and parliament. A speaker with a profile link
+        // is only matched this way when its name states a seat to check.
         let name_linked = sqlx::query_scalar::<_, i64>(
             r#"
             WITH speaker_houses AS (
@@ -2151,7 +2203,7 @@ impl DataStore for PostgresStore {
                 FROM speakers sp
                 JOIN sitting_speakers ss ON ss.speaker_id = sp.id AND ss.active
                 JOIN sittings s ON s.id = ss.sitting_id
-                WHERE sp.url IS NULL
+                WHERE (sp.url IS NULL OR speaker_seat(sp.name) IS NOT NULL)
                   AND sp.member_id IS NULL
                   AND length(sp.name) > 5
                 GROUP BY sp.id
@@ -2159,10 +2211,7 @@ impl DataStore for PostgresStore {
                    AND count(DISTINCT s.parliament) = 1
             ), scored AS (
                 SELECT sp.id AS speaker_id, m.id AS member_id,
-                       greatest(
-                           word_similarity(clean_speaker_name(sp.name), m.name),
-                           similarity(clean_speaker_name(sp.name), m.name)
-                       )::FLOAT AS score
+                       speaker_name_score(sp.name, m.name) AS score
                 FROM speakers sp
                 JOIN speaker_houses sh ON sh.speaker_id = sp.id
                 JOIN members m ON m.house = sh.house
@@ -2174,6 +2223,9 @@ impl DataStore for PostgresStore {
                        lead(score) OVER (PARTITION BY speaker_id ORDER BY score DESC) AS next_score
                 FROM scored
                 WHERE score >= 0.45
+                  AND NOT speaker_link_rejected(
+                      (SELECT name FROM speakers WHERE id = scored.speaker_id),
+                      false, scored.member_id)
             ), updated AS (
                 UPDATE speakers sp
                 SET member_id = ranked.member_id
@@ -2709,8 +2761,8 @@ mod tests {
         MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS, NEWS_MIGRATION,
         SITTING_PARLIAMENT_MIGRATION, SITTING_SECTION_TIMESTAMPS_MIGRATION,
         SITTING_TRANSCRIPT_SEGMENTS_MIGRATION, SITTING_YOUTUBE_TRANSCRIPT_MIGRATION,
-        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
-        UPDATE_SITTING_SQL,
+        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, SPEAKER_SEATS_MIGRATION,
+        UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -2756,7 +2808,9 @@ mod tests {
         assert!(bill_document_position < bill_name_position);
         let news_position = MIGRATIONS.find(NEWS_MIGRATION).unwrap();
         assert!(bill_name_position < news_position);
-        assert!(MIGRATIONS.ends_with(NEWS_MIGRATION));
+        let speaker_seats_position = MIGRATIONS.find(SPEAKER_SEATS_MIGRATION).unwrap();
+        assert!(news_position < speaker_seats_position);
+        assert!(MIGRATIONS.ends_with(SPEAKER_SEATS_MIGRATION));
     }
 
     #[test]

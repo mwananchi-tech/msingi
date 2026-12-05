@@ -93,6 +93,7 @@ This makes every target **idempotent**: re-running skips fresh summaries and reg
 | `bill-stages` | **No LLM.** Reads mzalendo's bill tracker and records where each bill stands (signed into law, passed, withdrawn or lapsed, still in the House) with the stage date and journey | — | `bills.tracker_url`, `bills.stage`, `bills.stage_kind`, `bills.stage_date`, `bills.stage_history` |
 | `bill-documents` | **No LLM.** Reads the parliament.go.ke file each bill's tracker page links, and whether it is the bill's own text or the Bills Tracker PDF | — | `bills.document_url`, `bills.document_kind`, `bills.document_checked_at` |
 | `bill-names` | **No LLM.** Corrects bill names that Hansard derived from section headings ("Message Passage Of The Finance Bill"), taking the tracker's official title where it agrees, and folds the duplicate bills those wrong names created into one row | — | `bills.name`, `bills.name_source`, `bills.name_checked_at`; merged bills' debates move to the survivor |
+| `speaker-links` | **No LLM.** Checks every speaker's member link against the seat printed with their name ("Hon. Alice Ng'ang'a (Thika Town, UDA)"), drops the links that contradict it, and links speakers again. Member ingest runs the same pass; this runs it without a scrape. See [Speaker links](#speaker-links-no-llm) | — | `speakers.member_id`; marks the speaker summaries of relinked speakers stale |
 | `news-feeds` | **No LLM.** Reads Kenyan outlets' RSS feeds and stores each new story's headline, link, outlet, date, image and a short snippet | — | `news_articles` |
 | `news` | Which collected stories are about each recently debated bill and each recent statement or question | Matching stories (headline, outlet, date, snippet) plus the bill's or topic's summary | `bill_news`, `topic_news` |
 
@@ -161,6 +162,31 @@ tracker PDF as the bill.
 Only bills with no link yet, or one checked more than 30 days ago, are fetched,
 which keeps a nightly run to a handful of pages after the first complete walk.
 A page with no link still records the check, so it is not refetched every run.
+
+## Speaker links (no LLM)
+
+Transcripts print most members with their seat: "Hon. Alice Ng'ang'a (Thika
+Town, UDA)". A speaker is linked to a member by the profile link mzalendo puts
+on the name, or, without one, by name similarity. Both have gone wrong:
+mzalendo once linked Alice Ng'ang'a's name to Abdi Ali Abdi's profile, and a
+shared first name let "Peter Kaluma" match Salasya Peter Kalerwa.
+
+Migration `0029_speaker_seats.sql` checks a link against the printed seat.
+`speaker_link_rejected(name, by_url, member)` refuses a link only when the
+seat disagrees with the member's and the name does not vouch for it: the name
+scores below 0.45 for a profile link or below 0.75 for a name match, or a
+member who holds the stated seat matches the name better. A disagreeing seat
+alone never rejects a link, because transcripts misspell seats ("Daadab") and
+sometimes print the wrong seat for the right member. Presiding officers'
+"(Hon. Name, Party)" tags, nominated members and senators carry no seat and
+are never rejected.
+
+Every linking pass applies the check, and a speaker whose profile link is
+rejected falls back to the name match. `link_speakers_to_members` (member
+ingest and the `speaker-links` target) first clears the links the check now
+refuses and marks those speakers' `topic_speakers` and
+`bill_mention_speakers` summaries stale, since the prompts name the linked
+member. The enricher then rewrites them.
 
 ## The bill-names target (no LLM)
 
