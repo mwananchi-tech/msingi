@@ -35,7 +35,7 @@ Details worth knowing:
 
 ## Scheduled runs (CI)
 
-`.github/workflows/enrich.yml` runs enrichment on a daily cron (03:00 UTC) plus manual `workflow_dispatch`. The no-LLM targets that re-read mzalendo (`kenya-law-bills`, `bill-stages`, `bill-documents`, `bill-names`, `standings`) run separately in `.github/workflows/mzalendo-refresh.yml`, on Mondays and Thursdays at 02:00 UTC: those facts change slowly, and twice a week keeps load on a third-party site low. Nothing is hardcoded: the database and provider come from repository configuration. There are two provider slots:
+`.github/workflows/enrich.yml` runs enrichment on a daily cron (03:00 UTC) plus manual `workflow_dispatch`. The no-LLM targets that re-read mzalendo (`kenya-law-bills`, `bill-stages`, `bill-documents`, `bill-names`, `standings`, `committees`) run separately in `.github/workflows/mzalendo-refresh.yml`, on Mondays and Thursdays at 02:00 UTC: those facts change slowly, and twice a week keeps load on a third-party site low. Nothing is hardcoded: the database and provider come from repository configuration. There are two provider slots:
 
 - **Primary** — secrets `ENRICH_DATABASE_URL` and `ENRICH_LLM_API_KEY`, variables `ENRICH_LLM_BASE_URL` and `ENRICH_LLM_MODEL`. Every target uses it by default.
 - **Secondary (optional)** — secret `ENRICH_SECONDARY_LLM_API_KEY`, variables `ENRICH_SECONDARY_LLM_BASE_URL`, `ENRICH_SECONDARY_LLM_MODEL`, and `ENRICH_SECONDARY_TARGETS` (a space-separated list of targets routed to it). Listed targets fall back to the primary when the secondary is unconfigured.
@@ -94,6 +94,7 @@ This makes every target **idempotent**: re-running skips fresh summaries and reg
 | `bill-documents` | **No LLM.** Reads the parliament.go.ke file each bill's tracker page links, and whether it is the bill's own text or the Bills Tracker PDF | — | `bills.document_url`, `bills.document_kind`, `bills.document_checked_at` |
 | `kenya-law-bills` | **No LLM.** Reads every bill on Kenya Law's listing (both Houses, 2013 onward), links our bills to them, and adds the bills no Hansard we hold has debated. See [Kenya Law bills](#the-kenya-law-bills-target-no-llm) | — | `bills.kenya_law_url`, `bills.kenya_law_work`, `bills.kenya_law_date`, `bills.house`; fills a missing `year` and `bill_number`; new bills with `name_source = 'kenya-law'` |
 | `bill-names` | **No LLM.** Corrects bill names that Hansard derived from section headings ("Message Passage Of The Finance Bill"), taking the tracker's official title where it agrees, and folds the duplicate bills those wrong names created into one row | — | `bills.name`, `bills.name_source`, `bills.name_checked_at`; merged bills' debates move to the survivor |
+| `committees` | **No LLM.** Reads both Houses' committee menus on parliament.go.ke and every committee's page, for the sitting Parliament only, and stores each committee with its chair, vice chair, members (linked to our members by name) and reports. See [Committees](#the-committees-target-no-llm) | — | `committees`, `committee_members`, `committee_reports` |
 | `speaker-links` | **No LLM.** Checks every speaker's member link against the seat printed with their name ("Hon. Alice Ng'ang'a (Thika Town, UDA)"), drops the links that contradict it, and links speakers again. Member ingest runs the same pass for the parliament it imports; this runs it for every parliament we hold members for, without a scrape. See [Speaker links](#speaker-links-no-llm) | — | `speakers.member_id`; marks the speaker summaries of relinked speakers stale |
 | `news-feeds` | **No LLM.** Reads Kenyan outlets' RSS feeds and stores each new story's headline, link, outlet, date, image and a short snippet | — | `news_articles` |
 | `news` | Which collected stories are about each recently debated bill and each recent statement or question | Matching stories (headline, outlet, date, snippet) plus the bill's or topic's summary | `bill_news`, `topic_news` |
@@ -244,6 +245,45 @@ title and year, such as the two 2022 Statute Law (Miscellaneous Amendments)
 Bills, against a held row with no number), 1 duplicate entry. A second run
 links all 930 again and adds nothing. The run is recorded in `ingestion_runs`
 under `kenya-law` and is `partial` while any bill is contested.
+
+## The committees target (no LLM)
+
+mzalendo records each member's committees as sentences on their profile
+("Chairperson of the Communication, Information and Innovation committee. from
+April 2025"), kept in `members.committees`. That says nothing about who else
+sits on a committee, and nothing about what it has reported. Parliament's own
+site has both.
+
+`committees` reads the National Assembly's committee menu
+(`/the-national-assembly/committees`) and the Senate's
+(`/the-senate/committees/senate-committees`), then each committee's page, one
+request a second. A page gives the chairperson, vice chairperson, members and
+the committee's reports, each a file under `/sites/default/files/YYYY-MM/`.
+
+- **Only the sitting Parliament.** The site shows only the current
+  committees. The `/12/` in many of their paths is part of the URL, not the
+  Parliament. The scraper refuses any Parliament but the sitting one
+  (`msingi::parliament::current_parliament()`, from today's date), and each
+  committee is stored with the Parliament it was read in.
+- **Identity.** A committee is keyed by its page's Drupal node (`node/10155`),
+  which stays the same when the page's path changes.
+- **Members.** Printed names ("HON. NYIKAL WAMBURA JAMES", "Hon. Owino, Martin
+  Peters", "Sen. Justice (Rtd.) Stewart Madzayo, EGH, MP") are reduced to their
+  name words, without titles, honours or initials, and matched against that
+  Parliament's members of the same House. A name links to the one member with
+  the same words. Failing that, it links to the one member whose words contain
+  the printed ones or are contained by them, sharing at least two. Last, it
+  allows a one-letter difference in words of five letters or more ("Phylis" and
+  "Phyllis"). A name that fits two members, or none, is stored unlinked and
+  logged.
+- **Refresh.** Each committee is written in one transaction. Members and
+  reports the page no longer lists are marked inactive, never deleted. A
+  committee gone from a menu that was read in full is marked inactive.
+
+On prod's members: 68 committees (45 National Assembly, 23 Senate), 954
+member listings with 945 linked, and 1,429 reports. The 9 unlinked are members
+we don't hold (Julius Melly, Shakila Abdalla Mohamed) and Dido Ali Rasso, whom
+we hold twice. A second run changes nothing.
 
 ## The bill-names target (no LLM)
 

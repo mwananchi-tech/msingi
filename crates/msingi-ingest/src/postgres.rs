@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use msingi::{HansardSitting, House, KenyaLawBill};
+use msingi::{CommitteeDetail, HansardSitting, House, KenyaLawBill};
 
 use crate::{
     Result,
     bill_match::BillIdentity,
     bill_name::{BillNamePlan, BillNamingState},
+    committees::{HouseMember, external_key as committee_external_key},
     extract::{ExtractedBillMention, ExtractedTopic},
     kenya_law_bills::HeldBill,
     news::{MatchTerms, NewsArticle, NewsSubject, NewsSubjectKind},
@@ -68,6 +69,8 @@ const SPEAKER_NAME_CHECK_MIGRATION: &str =
 const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parliament_source.sql");
 #[cfg(test)]
 const KENYA_LAW_MIGRATION: &str = include_str!("../migrations/0032_kenya_law.sql");
+#[cfg(test)]
+const COMMITTEES_MIGRATION: &str = include_str!("../migrations/0033_committees.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -159,6 +162,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0031_parliament_source.sql"),
     "\n",
     include_str!("../migrations/0032_kenya_law.sql"),
+    "\n",
+    include_str!("../migrations/0033_committees.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -257,6 +262,150 @@ impl PostgresStore {
 
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// The members of both Houses in one parliament, for matching committee
+    /// members.
+    pub async fn house_members(&self, parliament: &str) -> Result<Vec<HouseMember>> {
+        let rows: Vec<(Uuid, String, String)> =
+            sqlx::query_as("SELECT id, house, name FROM members WHERE parliament = $1")
+                .persistent(false)
+                .bind(parliament)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, house, name)| {
+                let house = match house.as_str() {
+                    "National Assembly" => House::NationalAssembly,
+                    "Senate" => House::Senate,
+                    _ => return None,
+                };
+                Some(HouseMember { id, house, name })
+            })
+            .collect())
+    }
+
+    /// Store one committee's page in one transaction: the committee, then
+    /// its members and reports. Members and reports the page no longer lists
+    /// are marked inactive, never deleted.
+    pub async fn store_committee(
+        &self,
+        detail: &CommitteeDetail,
+        links: &HashMap<String, Uuid>,
+    ) -> Result<()> {
+        let committee = &detail.committee;
+        let mut tx = self.pool.begin().await?;
+        let (committee_id,): (Uuid,) = sqlx::query_as(
+            r#"
+            INSERT INTO committees (house, parliament, name, category, url, external_key)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (parliament, house, external_key) DO UPDATE SET
+                name = EXCLUDED.name,
+                category = EXCLUDED.category,
+                url = EXCLUDED.url,
+                active = true,
+                last_seen_at = now(),
+                updated_at = CASE
+                    WHEN (committees.name, committees.category, committees.url, committees.active)
+                         IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.category, EXCLUDED.url, true)
+                    THEN now() ELSE committees.updated_at END
+            RETURNING id
+            "#,
+        )
+        .persistent(false)
+        .bind(committee.house.to_string())
+        .bind(&committee.parliament)
+        .bind(&committee.name)
+        .bind(committee.category.as_deref())
+        .bind(&committee.url)
+        .bind(committee_external_key(committee))
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE committee_members SET active = false WHERE committee_id = $1")
+            .persistent(false)
+            .bind(committee_id)
+            .execute(&mut *tx)
+            .await?;
+        for member in &detail.members {
+            sqlx::query(
+                r#"
+                INSERT INTO committee_members
+                    (committee_id, member_id, printed_name, role, profile_url)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (committee_id, printed_name) DO UPDATE SET
+                    member_id = EXCLUDED.member_id,
+                    role = EXCLUDED.role,
+                    profile_url = EXCLUDED.profile_url,
+                    active = true,
+                    last_seen_at = now()
+                "#,
+            )
+            .persistent(false)
+            .bind(committee_id)
+            .bind(links.get(&member.name))
+            .bind(&member.name)
+            .bind(member.role.as_str())
+            .bind(member.profile_url.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query("UPDATE committee_reports SET active = false WHERE committee_id = $1")
+            .persistent(false)
+            .bind(committee_id)
+            .execute(&mut *tx)
+            .await?;
+        for report in &detail.reports {
+            sqlx::query(
+                r#"
+                INSERT INTO committee_reports
+                    (committee_id, title, url, file_name, uploaded_month)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (committee_id, url) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    file_name = EXCLUDED.file_name,
+                    uploaded_month = EXCLUDED.uploaded_month,
+                    active = true,
+                    last_seen_at = now()
+                "#,
+            )
+            .persistent(false)
+            .bind(committee_id)
+            .bind(&report.title)
+            .bind(&report.url)
+            .bind(report.file_name.as_deref())
+            .bind(report.uploaded)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Mark a House's committees in a parliament inactive when a complete
+    /// read of its menu no longer lists them. Returns how many were marked.
+    pub async fn deactivate_committees(
+        &self,
+        house: House,
+        parliament: &str,
+        keep: &[String],
+    ) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE committees SET active = false, updated_at = now()
+            WHERE house = $1 AND parliament = $2 AND active
+              AND NOT (external_key = ANY($3))
+            "#,
+        )
+        .persistent(false)
+        .bind(house.to_string())
+        .bind(parliament)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Every bill, as the Kenya Law matcher sees it.
@@ -3025,7 +3174,7 @@ impl DataStore for PostgresStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        BILL_DOCUMENT_MIGRATION, BILL_NAME_MIGRATION, BILL_STAGE_MIGRATION,
+        BILL_DOCUMENT_MIGRATION, BILL_NAME_MIGRATION, BILL_STAGE_MIGRATION, COMMITTEES_MIGRATION,
         DERIVED_RECONCILIATION_MIGRATION, FIND_CANONICAL_MEMBER_SQL,
         FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
         INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
@@ -3088,7 +3237,9 @@ mod tests {
         assert!(speaker_name_check_position < parliament_source_position);
         let kenya_law_position = MIGRATIONS.find(KENYA_LAW_MIGRATION).unwrap();
         assert!(parliament_source_position < kenya_law_position);
-        assert!(MIGRATIONS.ends_with(KENYA_LAW_MIGRATION));
+        let committees_position = MIGRATIONS.find(COMMITTEES_MIGRATION).unwrap();
+        assert!(kenya_law_position < committees_position);
+        assert!(MIGRATIONS.ends_with(COMMITTEES_MIGRATION));
     }
 
     #[test]

@@ -25,7 +25,7 @@ Mzalendo's two site generations, and Parliament's own site:
 |---|---|---|
 | `mzalendo-archive` | `info.mzalendo.com` | Sittings before **2013-03-28** (HTML parsing) |
 | `mzalendo-current` | `mzalendo.com` | Sittings on/after the cutoff (HTML listing + official PDF transcript) |
-| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Transcripts still come from mzalendo until #132. |
+| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Committees, their members and reports, by the `committees` enrichment target (#152). Transcripts still come from mzalendo until #132. |
 | `kenya-law` | `kenyalaw.org` | Every bill both Houses have printed since 2013, linked to our bills and added where we hold none, by the `kenya-law-bills` enrichment target (#151). See [docs/enrichment.md](enrichment.md#the-kenya-law-bills-target-no-llm). |
 
 Parliament's listings are paged Drupal tables, one per House, filtered by `field_parliament_value` (`2013` for the 11th Parliament, `2017` to `2021` for the 12th, `2022` for the 13th). The scraper reads only the main table, since every page repeats a sidebar of the latest documents, and sends at most one request a second. Each PDF's sitting date and session come from its hand-typed file name, so they are a hint until the PDF's cover page confirms them. Rows that are not Hansards, have no readable date, or re-upload a file already listed come back in `skipped`.

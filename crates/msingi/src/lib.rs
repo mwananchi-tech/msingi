@@ -1,7 +1,7 @@
 pub mod dates;
 pub mod kenya_law;
 pub mod mzalendo;
-pub(crate) mod parliament;
+pub mod parliament;
 pub mod slug;
 pub mod types;
 
@@ -14,6 +14,7 @@ pub use mzalendo::unified::types::{
     ParliamentaryActivity, SittingListOptions, StandingEnd, VoteRecord,
 };
 pub use parliament::types::{
+    CommitteeDetail, CommitteeMember, CommitteeReport, CommitteeRole, ParliamentCommittee,
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
 pub use types::House;

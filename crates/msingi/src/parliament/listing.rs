@@ -283,7 +283,7 @@ fn strip_pdf_extension(name: &str) -> &str {
 }
 
 /// Decode `%XX` escapes. Invalid escapes are kept as written.
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

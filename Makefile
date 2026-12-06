@@ -36,7 +36,7 @@ PIPELINE_FLAGS = --database-url $(DATABASE_URL) $(if $(METRICS_URL),--metrics-ur
 
 .PHONY: build check fmt sync-types ingest ingest-with-profiles enrich-bill-mentions enrich-bill-journeys \
         enrich-bill-speakers enrich-topics enrich-topic-speakers enrich-sittings \
-        enrich-youtube enrich-standings enrich-bill-stages enrich-bill-documents enrich-bill-names enrich-kenya-law-bills \
+        enrich-youtube enrich-standings enrich-bill-stages enrich-bill-documents enrich-bill-names enrich-kenya-law-bills enrich-committees \
         enrich-speaker-links enrich-news-feeds enrich-news parliament-sources \
         enrich-all \
         db-pull db-push \
@@ -150,6 +150,11 @@ enrich-bill-names: build
 enrich-kenya-law-bills: build
 	$(PIPELINE) $(PIPELINE_FLAGS) enrich kenya-law-bills
 
+# Committees, their members and reports from parliament.go.ke, for the
+# sitting Parliament only. No LLM.
+enrich-committees: build
+	$(PIPELINE) $(PIPELINE_FLAGS) enrich committees
+
 # Check speakers' member links against the seat printed with their name and
 # relink the ones that contradict it. No LLM, no scrape.
 enrich-speaker-links: build
@@ -174,7 +179,7 @@ enrich-news: build
 		--news-limit $(NEWS_LIMIT) $(ENRICH_FLAGS)
 
 enrich-all: enrich-youtube enrich-standings enrich-kenya-law-bills enrich-bill-stages enrich-bill-documents \
-            enrich-bill-names enrich-speaker-links \
+            enrich-bill-names enrich-committees enrich-speaker-links \
             enrich-bill-mentions \
             enrich-bill-journeys enrich-bill-speakers enrich-topics enrich-topic-speakers \
             enrich-sittings enrich-news
