@@ -4,7 +4,9 @@ use chrono::{NaiveDate, NaiveTime, Timelike};
 use pdf_inspector::{MarkdownOptions, PdfOptions, process_pdf_mem_with_options};
 use regex::Regex;
 
-use super::types::{Contribution, HansardSection, HansardSitting, HansardSubsection, House};
+use super::types::{
+    Contribution, HansardPdfCover, HansardSection, HansardSitting, HansardSubsection, House,
+};
 
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -163,6 +165,19 @@ pub fn parse_sitting(text: &str, pdf_url: &str) -> Result<HansardSitting, PdfErr
         sentiment: None,
         pdf_url: Some(pdf_url.to_owned()),
         sections,
+    })
+}
+
+/// The house, date and start time printed at the top of a Hansard PDF,
+/// without parsing the transcript itself.
+pub fn parse_cover(text: &str) -> Result<HansardPdfCover, PdfError> {
+    let house = parse_house(text)?;
+    let (date, _) = parse_date(text)?;
+    let start_time = parse_time(text)?;
+    Ok(HansardPdfCover {
+        house,
+        date,
+        start_time,
     })
 }
 
@@ -744,6 +759,20 @@ Petition.
         assert_eq!(sitting.house, House::Senate);
         assert_eq!(sitting.date.to_string(), "2026-07-15");
         assert_eq!(sitting.day_of_week, "Wednesday");
+    }
+
+    #[tokio::test]
+    async fn reads_the_cover_without_the_transcript() {
+        let bytes = std::fs::read("fixtures/current/hansard_pdf_superscript_ordinals_senate.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let cover = parse_cover(&text).unwrap();
+        let sitting = parse_sitting(&text, "https://mzalendo.com/source.pdf").unwrap();
+
+        assert_eq!(cover.house, House::Senate);
+        assert_eq!(cover.date, sitting.date);
+        assert_eq!(cover.start_time, sitting.time);
+        assert!(cover.start_time.is_some());
     }
 
     fn contributions(sitting: &HansardSitting) -> Vec<&Contribution> {

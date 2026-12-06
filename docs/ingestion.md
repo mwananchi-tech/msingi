@@ -25,9 +25,24 @@ Mzalendo's two site generations, and Parliament's own site:
 |---|---|---|
 | `mzalendo-archive` | `info.mzalendo.com` | Sittings before **2013-03-28** (HTML parsing) |
 | `mzalendo-current` | `mzalendo.com` | Sittings on/after the cutoff (HTML listing + official PDF transcript) |
-| `parliament-go-ke` | `www.parliament.go.ke` | Registered, not yet ingested. `HansardScraper::list_parliament_hansards` lists a House's Hansard PDFs and video links for one parliament (#130); matching them to sittings comes next (#131). |
+| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Transcripts still come from mzalendo until #132. |
 
 Parliament's listings are paged Drupal tables, one per House, filtered by `field_parliament_value` (`2013` for the 11th Parliament, `2017` to `2021` for the 12th, `2022` for the 13th). The scraper reads only the main table, since every page repeats a sidebar of the latest documents, and sends at most one request a second. Each PDF's sitting date and session come from its hand-typed file name, so they are a hint until the PDF's cover page confirms them. Rows that are not Hansards, have no readable date, or re-upload a file already listed come back in `skipped`.
+
+### Attaching Parliament's PDFs (`parliament-sources`)
+
+`msingi-pipeline parliament-sources --parliament 13th-parliament [--house na|senate] [--dry-run] [--report out.json]` crawls both Houses' listings and records each PDF as a `sitting_sources` row under `parliament-go-ke` on the sitting it records. The row's external key is the file's path, so `http://`, `www.` and re-crawls resolve to the same row, and a PDF once attached never moves to another sitting. It never creates a sitting: a PDF for a day we hold no sitting is reported, and taking transcripts from these PDFs is #132.
+
+A PDF matches on house, date and session, in this order:
+
+1. A held sitting already transcribed from the same PDF.
+2. The only sitting that day, when either side gives no session.
+3. The one sitting that day with the session the file name gives.
+4. When the file name gives none and the day has several sittings, or its session matches none of them, the session read from the PDF's first page ("The Senate met at 2.30 p.m."; before noon is morning, from 17:00 evening). When the first page dates the sitting differently, its date is used and the difference reported.
+
+Held sessions come from the latest source snapshot (`raw_json->>'session_type'`, canonicalised from labels like "Afternoon Sitting · Mzalendo"), since the `session_type` column keeps whatever the first ingest recorded.
+
+Anything else is reported, not guessed: unmatched PDFs (with held sittings within three days that Parliament does not date, in case the two sources date a sitting differently), ambiguous days (two held sittings with the same session, such as mzalendo's duplicate documents), session conflicts, unreadable covers, and held days Parliament does not list. The run is audited in `ingestion_runs` under `parliament-go-ke` and is `partial` while any PDF is left unattached, with the details in `error_metadata`.
 
 `sitting_source_keys()` in `pipeline.rs` decides which source keys a sitting ingest claims: archive only if the range ends before the cutoff, current only if it starts on/after the cutoff or no dates are given, both if the range spans it. The scraper itself (`unified/scraper.rs`) routes listings the same way and merges both sources in parallel for spanning ranges.
 

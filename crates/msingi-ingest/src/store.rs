@@ -112,11 +112,36 @@ impl SittingSourceIdentity {
     }
 }
 
+impl SittingSourceIdentity {
+    /// The identity of a Hansard PDF on parliament.go.ke. Its external key
+    /// is the file's path, which stays the same whether the link was written
+    /// with or without `www.` or over http.
+    pub fn parliament_pdf(pdf_url: &str) -> Self {
+        let normalized_url = normalize_source_url(pdf_url);
+        let external_key = url::Url::parse(pdf_url)
+            .ok()
+            .map(|parsed| parsed.path().to_owned())
+            .filter(|path| path.len() > 1);
+        Self {
+            source_key: crate::parliament_sources::PARLIAMENT_SOURCE_KEY.to_owned(),
+            source_url: pdf_url.to_owned(),
+            normalized_url,
+            external_key,
+        }
+    }
+}
+
 fn normalize_source_url(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
         return url.trim_end_matches('/').to_owned();
     };
-    if matches!(parsed.host_str(), Some("mzalendo.com" | "www.mzalendo.com")) {
+    if matches!(
+        parsed.host_str(),
+        Some("parliament.go.ke" | "www.parliament.go.ke")
+    ) {
+        let _ = parsed.set_host(Some("www.parliament.go.ke"));
+        let _ = parsed.set_scheme("https");
+    } else if matches!(parsed.host_str(), Some("mzalendo.com" | "www.mzalendo.com")) {
         let _ = parsed.set_host(Some("mzalendo.com"));
         let _ = parsed.set_scheme("https");
     } else if matches!(
