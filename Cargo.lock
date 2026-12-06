@@ -2139,6 +2139,7 @@ dependencies = [
  "schemars",
  "scraper",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "ts-rs",

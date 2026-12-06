@@ -35,6 +35,8 @@ pub enum SkippedHansardReason {
     Undated,
     /// A re-upload of a file already listed, such as `..._1.pdf`.
     Duplicate,
+    /// A repository record with no PDF attached.
+    NoPdf,
 }
 
 /// A listing row that was left out, kept so callers can report it.

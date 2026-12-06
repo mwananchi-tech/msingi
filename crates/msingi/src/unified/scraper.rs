@@ -180,6 +180,17 @@ impl HansardScraper {
             .await?)
     }
 
+    /// List every report in a House's Hansard repository on Parliament's
+    /// DSpace sites, oldest first: the National Assembly's since 1995, the
+    /// Senate's since 2013. Each comes with its parliament, from the
+    /// repository's collection or the sitting date.
+    pub async fn list_repository_hansards(
+        &self,
+        house: House,
+    ) -> Result<ParliamentHansardCrawl, ScraperError> {
+        Ok(self.parliament.fetch_repository_hansards(house).await?)
+    }
+
     /// Read the house, date and start time printed on a Hansard PDF's first
     /// page. The PDF must be on Parliament's or mzalendo's hosts.
     pub async fn read_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
