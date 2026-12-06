@@ -175,7 +175,7 @@ pub(super) fn parse_file_name(pdf_url: &str) -> FileName {
 }
 
 /// The first date in `name`, with the text that follows it.
-fn sitting_date(name: &str, upload_year: Option<i32>) -> Option<(NaiveDate, &str)> {
+pub(super) fn sitting_date(name: &str, upload_year: Option<i32>) -> Option<(NaiveDate, &str)> {
     for caps in DAY_MONTH_YEAR.captures_iter(name) {
         let (Some(month), Ok(day), Ok(year)) = (
             month_number(&caps[3]),
@@ -250,7 +250,7 @@ fn checked_date(
 
 /// The session named after the date: a letter ("(A)", "2015P"), a word
 /// ("Morning Sitting") or a clock time ("at 2.30 p.m.").
-fn session_type(rest: &str) -> Option<&'static str> {
+pub(super) fn session_type(rest: &str) -> Option<&'static str> {
     let from_letter = SESSION_LETTER
         .captures(rest)
         .map(|c| c[1].to_ascii_lowercase());

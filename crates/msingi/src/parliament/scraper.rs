@@ -4,6 +4,7 @@ use std::time::Duration;
 use reqwest::Client;
 
 use super::listing::{FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows};
+use super::repository::{REQUEST_TIMEOUT, merge_pages, parse_search_page, search_url};
 use super::types::{
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
@@ -11,6 +12,9 @@ use crate::types::House;
 
 /// Pause between listing requests, so a crawl sends at most one a second.
 const REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Pause before retrying a repository page, multiplied by the attempt.
+const REPOSITORY_RETRY_PAUSE: Duration = Duration::from_secs(10);
 
 /// A listing filter has never had more than about 25 pages. A crawl that
 /// runs far past that is paging through something else.
@@ -24,6 +28,8 @@ pub enum ScraperError {
     UnknownParliament(String),
     #[error("Stopped after {0} listing pages without reaching the last one")]
     TooManyPages(u32),
+    #[error("Unexpected Hansard repository response: {0}")]
+    InvalidResponse(String),
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +100,72 @@ impl WebScraper {
             }
         }
         Ok(collector.finish())
+    }
+}
+
+impl WebScraper {
+    /// Every report in a House's Hansard repository, oldest first: since
+    /// 1995 for the National Assembly, 2013 for the Senate. Sends one
+    /// request at a time, fifty reports each, a second apart.
+    pub async fn fetch_repository_hansards(
+        &self,
+        house: House,
+    ) -> Result<ParliamentHansardCrawl, ScraperError> {
+        let mut pages = Vec::new();
+        let mut total_pages = 1;
+        let mut page = 0;
+        while page < total_pages {
+            if page >= MAX_PAGES {
+                return Err(ScraperError::TooManyPages(page));
+            }
+            if page > 0 {
+                tokio::time::sleep(self.interval).await;
+            }
+            let url = search_url(house, page);
+            log::info!("Fetching Hansard repository page: {url}");
+            let json = self.get_repository_page(&url).await?;
+            let parsed = parse_search_page(house, &json).map_err(ScraperError::InvalidResponse)?;
+            total_pages = parsed.total_pages;
+            let empty = parsed.listings.is_empty() && parsed.skipped.is_empty();
+            pages.push(parsed);
+            if empty {
+                break;
+            }
+            page += 1;
+        }
+        Ok(merge_pages(pages))
+    }
+}
+
+impl WebScraper {
+    /// A repository search page. The repositories now and then take over a
+    /// minute to answer, so a slow or failed request is tried again, up to
+    /// three times, after a growing pause.
+    async fn get_repository_page(&self, url: &str) -> Result<String, ScraperError> {
+        const ATTEMPTS: u32 = 3;
+        let mut attempt = 1;
+        loop {
+            let result = async {
+                self.client
+                    .get(url)
+                    .timeout(REQUEST_TIMEOUT)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await
+            }
+            .await;
+            match result {
+                Ok(json) => return Ok(json),
+                Err(error) if attempt < ATTEMPTS => {
+                    log::warn!("Hansard repository page failed (attempt {attempt}): {error}");
+                    tokio::time::sleep(REPOSITORY_RETRY_PAUSE * attempt).await;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
