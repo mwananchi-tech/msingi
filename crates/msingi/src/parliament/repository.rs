@@ -175,7 +175,7 @@ fn parliament_from_collection(name: &str) -> Option<String> {
 }
 
 /// The parliament sitting on a date, by the first sitting of each.
-fn parliament_for_date(date: NaiveDate) -> &'static str {
+pub(crate) fn parliament_for_date(date: NaiveDate) -> &'static str {
     const FIRST_SITTINGS: [(i32, u32, u32, &str); 6] = [
         (2022, 9, 8, "13th-parliament"),
         (2017, 8, 31, "12th-parliament"),

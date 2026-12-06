@@ -7,9 +7,19 @@
 //! Parliament also keeps every Hansard since 1995 in two DSpace
 //! repositories, one per House, which `repository` reads.
 
+pub(crate) mod committees;
 mod listing;
 mod repository;
 pub(crate) mod scraper;
 pub(crate) mod types;
 
 pub(crate) const BASE_URL: &str = "https://www.parliament.go.ke";
+
+pub use scraper::{ScraperError, WebScraper as ParliamentScraper};
+
+/// The Parliament sitting today, such as `13th-parliament`. Parliament's
+/// site shows only the sitting Parliament's committees, so committees are
+/// read for this one alone.
+pub fn current_parliament() -> &'static str {
+    repository::parliament_for_date(chrono::Utc::now().date_naive())
+}

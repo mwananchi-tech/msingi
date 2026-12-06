@@ -7,6 +7,8 @@ name: Mzalendo refresh
 #   bill-documents  each tracker page's linked parliament.go.ke document
 #   bill-names      official titles from the tracker; folds duplicate bills
 #   standings       every member profile: why and when service ended
+#   committees      parliament.go.ke's committees, their members and
+#                   reports, for the sitting Parliament (#152)
 #
 # These facts change slowly (members rarely leave mid-term, bills move when
 # Parliament sits), so twice a week is enough and keeps load on a
@@ -37,6 +39,10 @@ on:
         default: true
       standings:
         description: "standings"
+        type: boolean
+        default: true
+      committees:
+        description: "committees"
         type: boolean
         default: true
 
@@ -71,6 +77,7 @@ jobs:
           RUN_BILL_DOCUMENTS: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_documents }}
           RUN_BILL_NAMES: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_names }}
           RUN_STANDINGS: ${{ github.event_name != 'workflow_dispatch' || inputs.standings }}
+          RUN_COMMITTEES: ${{ github.event_name != 'workflow_dispatch' || inputs.committees }}
         run: |
           set -u
           if [ -z "${DATABASE_URL:-}" ]; then
@@ -78,7 +85,7 @@ jobs:
             exit 0
           fi
           failed=0
-          for target in bill-stages bill-documents bill-names standings; do
+          for target in bill-stages bill-documents bill-names standings committees; do
             flag="RUN_$(echo "$target" | tr 'a-z-' 'A-Z_')"
             [ "${!flag:-false}" = "true" ] || continue
             echo "::group::refresh $target"

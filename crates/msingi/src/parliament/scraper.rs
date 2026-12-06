@@ -3,13 +3,15 @@ use std::time::Duration;
 
 use reqwest::Client;
 
+use super::committees::{menu_path, parse_committee_menu, parse_committee_page};
 use super::listing::{FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows};
 use super::repository::{
     MIN_PAGE_SIZE, PAGE_SIZE, REQUEST_TIMEOUT, RepositoryPage, merge_pages, parse_search_page,
     search_url,
 };
 use super::types::{
-    ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
+    CommitteeDetail, ParliamentCommittee, ParliamentHansardCrawl, ParliamentHansardListing,
+    SkippedHansardReason, SkippedHansardRow,
 };
 use crate::types::House;
 use std::future::Future;
@@ -33,6 +35,10 @@ pub enum ScraperError {
     UnknownParliament(String),
     #[error("Stopped after {0} listing pages without reaching the last one")]
     TooManyPages(u32),
+    #[error(
+        "parliament.go.ke shows only the sitting Parliament's committees ({current}), not the {asked}'s"
+    )]
+    NotCurrentParliament { asked: String, current: String },
     #[error("Unexpected Hansard repository response: {0}")]
     InvalidResponse(String),
 }
@@ -45,6 +51,7 @@ pub struct WebScraper {
 }
 
 impl WebScraper {
+    /// A scraper for parliament.go.ke and Parliament's Hansard repositories.
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
@@ -105,6 +112,58 @@ impl WebScraper {
             }
         }
         Ok(collector.finish())
+    }
+}
+
+impl WebScraper {
+    async fn get_page(&self, url: &str) -> Result<String, ScraperError> {
+        Ok(self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?)
+    }
+
+    /// Every committee on a House's committee menu, in menu order.
+    ///
+    /// The site shows only the sitting Parliament's committees, so asking for
+    /// any other Parliament is an error rather than a request for pages that
+    /// do not exist.
+    pub async fn fetch_committees(
+        &self,
+        house: House,
+        parliament: &str,
+    ) -> Result<Vec<ParliamentCommittee>, ScraperError> {
+        let current = super::current_parliament();
+        if parliament != current {
+            return Err(ScraperError::NotCurrentParliament {
+                asked: parliament.to_string(),
+                current: current.to_string(),
+            });
+        }
+        let url = format!("{}{}", self.base_url, menu_path(house));
+        log::info!("Fetching Parliament committee menu: {url}");
+        let committees = parse_committee_menu(&self.get_page(&url).await?, house, parliament);
+        if committees.is_empty() {
+            return Err(ScraperError::InvalidResponse(format!(
+                "no committees on {url}"
+            )));
+        }
+        Ok(committees)
+    }
+
+    /// One committee's page: its members and reports. Callers pace these
+    /// requests; the menu has about 45 committees a House.
+    pub async fn fetch_committee(
+        &self,
+        committee: &ParliamentCommittee,
+    ) -> Result<CommitteeDetail, ScraperError> {
+        log::info!("Fetching Parliament committee: {}", committee.url);
+        let html = self.get_page(&committee.url).await?;
+        Ok(parse_committee_page(&html, committee.clone()))
     }
 }
 

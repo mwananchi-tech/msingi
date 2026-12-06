@@ -1,12 +1,13 @@
 pub(crate) mod archive;
 pub(crate) mod current;
 pub mod dates;
-pub(crate) mod parliament;
+pub mod parliament;
 pub mod slug;
 pub mod types;
 pub mod unified;
 
 pub use parliament::types::{
+    CommitteeDetail, CommitteeMember, CommitteeReport, CommitteeRole, ParliamentCommittee,
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
 pub use types::House;
