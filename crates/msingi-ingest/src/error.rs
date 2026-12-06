@@ -6,6 +6,10 @@ pub enum IngestError {
     Store(String),
     #[error("Scraper error: {0}")]
     Scraper(#[from] ScraperError),
+    #[error("Kenya Law scraper error: {0}")]
+    KenyaLaw(#[from] msingi::kenya_law::ScraperError),
+    #[error("Parliament scraper error: {0}")]
+    Parliament(#[from] msingi::parliament::ScraperError),
     #[error("Embed error: {0}")]
     Embed(String),
     #[error("Serialization error: {0}")]

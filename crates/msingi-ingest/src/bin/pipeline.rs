@@ -330,7 +330,7 @@ struct EnrichCmd {
     news_limit: u32,
 
     /// Read and plan, but write nothing. Supported by standings, bill-stages,
-    /// bill-documents, bill-names, news-feeds and news.
+    /// bill-documents, bill-names, kenya-law-bills, committees, news-feeds and news.
     #[arg(long)]
     dry_run: bool,
 }
@@ -430,6 +430,8 @@ impl EnrichCmd {
             EnrichTarget::BillDocuments => self.run_bill_documents(pipeline).await,
             EnrichTarget::BillNames => self.run_bill_names(pipeline).await,
             EnrichTarget::SpeakerLinks => self.run_speaker_links(store).await,
+            EnrichTarget::KenyaLawBills => self.run_kenya_law_bills(pipeline).await,
+            EnrichTarget::Committees => self.run_committees(store, pipeline.is_dry_run()).await,
             EnrichTarget::NewsFeeds => {
                 if !self.collect_news_feeds(store, metrics).await {
                     process::exit(1);
@@ -1166,6 +1168,95 @@ impl EnrichCmd {
         }
     }
 
+    /// Link our bills to Kenya Law's listing and add the bills no Hansard we
+    /// hold has debated. Needs no LLM.
+    async fn run_kenya_law_bills(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        use msingi::kenya_law::KenyaLawScraper;
+        use msingi_ingest::kenya_law_bills::sync_kenya_law_bills;
+        let scraper = match KenyaLawScraper::new() {
+            Ok(scraper) => scraper,
+            Err(error) => {
+                log::error!("kenya law bills: could not build the scraper: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        };
+        match sync_kenya_law_bills(&scraper, pipeline.store(), pipeline.is_dry_run()).await {
+            Ok(report) => {
+                log::info!(
+                    "kenya law bills: {} listed; linked {:?}; {} added; {} contested, {} duplicate entries, {} unnamed, {} failed",
+                    report.listed,
+                    report.linked,
+                    report.added,
+                    report.contested.len(),
+                    report.duplicates.len(),
+                    report.unnamed.len(),
+                    report.failed.len(),
+                );
+                for bill in report.contested.iter().chain(&report.unnamed) {
+                    log::warn!("kenya law bills: left out {bill}");
+                }
+                for failure in &report.failed {
+                    log::warn!("kenya law bills: failed {failure}");
+                }
+                if !report.failed.is_empty() {
+                    self.target_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                log::error!("kenya law bills failed: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Read both Houses' committees, their members and reports from
+    /// parliament.go.ke, for the sitting Parliament only. Needs no LLM.
+    async fn run_committees(&self, store: &PostgresStore, dry_run: bool) {
+        use msingi::parliament::ParliamentScraper;
+        use msingi_ingest::committees::sync_committees;
+        let scraper = match ParliamentScraper::new() {
+            Ok(scraper) => scraper,
+            Err(error) => {
+                log::error!("committees: could not build the scraper: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        };
+        match sync_committees(&scraper, store, dry_run).await {
+            Ok(report) => {
+                log::info!(
+                    "committees: {} committees, {} members ({} linked), {} reports, {} deactivated, {} failed",
+                    report.committees,
+                    report.members,
+                    report.members_linked,
+                    report.reports,
+                    report.deactivated_committees,
+                    report.failed.len(),
+                );
+                for name in &report.unlinked {
+                    log::warn!("committees: no member matched {name}");
+                }
+                for failure in &report.failed {
+                    log::warn!("committees: failed {failure}");
+                }
+                if !report.failed.is_empty() {
+                    self.target_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                log::error!("committees failed: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Record the document each bill's tracker page links. Needs no LLM.
     async fn run_bill_documents(&self, pipeline: &IngestPipeline<PostgresStore>) {
         match pipeline.ingest_bill_documents(self.concurrency).await {
@@ -1453,6 +1544,8 @@ enum EnrichTarget {
     NewsFeeds,
     News,
     SpeakerLinks,
+    KenyaLawBills,
+    Committees,
 }
 
 impl Display for EnrichTarget {
@@ -1472,6 +1565,8 @@ impl Display for EnrichTarget {
             Self::NewsFeeds => write!(f, "news-feeds"),
             Self::News => write!(f, "news"),
             Self::SpeakerLinks => write!(f, "speaker-links"),
+            Self::KenyaLawBills => write!(f, "kenya-law-bills"),
+            Self::Committees => write!(f, "committees"),
         }
     }
 }

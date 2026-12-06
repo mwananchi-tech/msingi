@@ -28,7 +28,7 @@ pub struct SittingListOptions {
     pub offset: Option<usize>,
 }
 
-pub use crate::current::types::{
+pub use crate::mzalendo::current::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
     BillTrackerPage, HansardPdfCover, Member, MemberProfile, ParliamentaryActivity, StandingEnd,
     VoteRecord,
@@ -44,8 +44,8 @@ pub enum DataSource {
 impl Display for DataSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DataSource::Archive => write!(f, "{}", crate::archive::BASE_URL),
-            DataSource::Current => write!(f, "{}", crate::current::BASE_URL),
+            DataSource::Archive => write!(f, "{}", crate::mzalendo::archive::BASE_URL),
+            DataSource::Current => write!(f, "{}", crate::mzalendo::current::BASE_URL),
         }
     }
 }
@@ -95,8 +95,8 @@ pub enum HansardListingKind {
     ExternalPdf,
 }
 
-impl From<crate::archive::types::HansardListing> for HansardListing {
-    fn from(l: crate::archive::types::HansardListing) -> Self {
+impl From<crate::mzalendo::archive::types::HansardListing> for HansardListing {
+    fn from(l: crate::mzalendo::archive::types::HansardListing) -> Self {
         Self {
             house: l.house,
             date: l.date,
@@ -111,8 +111,8 @@ impl From<crate::archive::types::HansardListing> for HansardListing {
     }
 }
 
-impl From<crate::current::types::HansardListing> for HansardListing {
-    fn from(l: crate::current::types::HansardListing) -> Self {
+impl From<crate::mzalendo::current::types::HansardListing> for HansardListing {
+    fn from(l: crate::mzalendo::current::types::HansardListing) -> Self {
         Self {
             house: l.house,
             date: l.date,
@@ -123,10 +123,10 @@ impl From<crate::current::types::HansardListing> for HansardListing {
             end_time: None,
             source: DataSource::Current,
             kind: match l.kind {
-                crate::current::types::HansardListingKind::Transcript => {
+                crate::mzalendo::current::types::HansardListingKind::Transcript => {
                     HansardListingKind::Transcript
                 }
-                crate::current::types::HansardListingKind::ExternalPdf => {
+                crate::mzalendo::current::types::HansardListingKind::ExternalPdf => {
                     HansardListingKind::ExternalPdf
                 }
             },
@@ -163,7 +163,7 @@ pub struct HansardSitting {
 
 impl HansardSitting {
     pub(crate) fn from_archive(
-        sitting: crate::archive::types::HansardSitting,
+        sitting: crate::mzalendo::archive::types::HansardSitting,
         url: String,
     ) -> Self {
         Self {
@@ -190,7 +190,7 @@ impl HansardSitting {
     }
 
     pub(crate) fn from_current(
-        sitting: crate::current::types::HansardSitting,
+        sitting: crate::mzalendo::current::types::HansardSitting,
         url: String,
     ) -> Self {
         Self {
@@ -226,8 +226,8 @@ pub struct HansardSection {
     pub contributions: Vec<Contribution>,
 }
 
-impl From<crate::archive::types::HansardSection> for HansardSection {
-    fn from(s: crate::archive::types::HansardSection) -> Self {
+impl From<crate::mzalendo::archive::types::HansardSection> for HansardSection {
+    fn from(s: crate::mzalendo::archive::types::HansardSection) -> Self {
         let section_type = match s.title {
             Some(title) => format!("{}: {}", s.section_type, title),
             None => s.section_type,
@@ -244,8 +244,8 @@ impl From<crate::archive::types::HansardSection> for HansardSection {
     }
 }
 
-impl From<crate::current::types::HansardSection> for HansardSection {
-    fn from(s: crate::current::types::HansardSection) -> Self {
+impl From<crate::mzalendo::current::types::HansardSection> for HansardSection {
+    fn from(s: crate::mzalendo::current::types::HansardSection) -> Self {
         Self {
             section_type: s.section_type,
             subsections: s
@@ -270,8 +270,8 @@ pub struct HansardSubsection {
     pub contributions: Vec<Contribution>,
 }
 
-impl From<crate::current::types::HansardSubsection> for HansardSubsection {
-    fn from(s: crate::current::types::HansardSubsection) -> Self {
+impl From<crate::mzalendo::current::types::HansardSubsection> for HansardSubsection {
+    fn from(s: crate::mzalendo::current::types::HansardSubsection) -> Self {
         Self {
             title: s.title,
             contributions: s
@@ -294,8 +294,8 @@ pub struct Contribution {
     pub procedural_notes: Vec<String>,
 }
 
-impl From<crate::archive::types::Contribution> for Contribution {
-    fn from(c: crate::archive::types::Contribution) -> Self {
+impl From<crate::mzalendo::archive::types::Contribution> for Contribution {
+    fn from(c: crate::mzalendo::archive::types::Contribution) -> Self {
         Self {
             speaker_name: c.speaker_name,
             speaker_role: c.speaker_role,
@@ -306,8 +306,8 @@ impl From<crate::archive::types::Contribution> for Contribution {
     }
 }
 
-impl From<crate::current::types::Contribution> for Contribution {
-    fn from(c: crate::current::types::Contribution) -> Self {
+impl From<crate::mzalendo::current::types::Contribution> for Contribution {
+    fn from(c: crate::mzalendo::current::types::Contribution) -> Self {
         Self {
             speaker_name: c.speaker_name,
             speaker_role: None,

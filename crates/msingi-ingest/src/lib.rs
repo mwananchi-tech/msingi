@@ -1,9 +1,11 @@
 pub mod bill_match;
 pub mod bill_name;
+pub mod committees;
 pub mod embed;
 pub mod enricher;
 pub mod error;
 pub mod extract;
+pub mod kenya_law_bills;
 pub mod metrics;
 pub mod news;
 pub mod parliament_sources;
