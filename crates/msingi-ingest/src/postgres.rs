@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use msingi::HansardSitting;
+use msingi::{HansardSitting, House};
 
 use crate::{
     Result,
@@ -12,6 +12,7 @@ use crate::{
     bill_name::{BillNamePlan, BillNamingState},
     extract::{ExtractedBillMention, ExtractedTopic},
     news::{MatchTerms, NewsArticle, NewsSubject, NewsSubjectKind},
+    parliament_sources::{HeldSitting, PARLIAMENT_SOURCE_KEY, known_session},
     store::{
         BillMentionContext, DataStore, IngestionRunCompletion, MemberProfileData, MemberRecord,
         MemberSourceIdentity, PendingBillAppearanceSummary, PendingBillJourneySummary,
@@ -64,6 +65,16 @@ const SPEAKER_NAME_CHECK_MIGRATION: &str =
     include_str!("../migrations/0030_speaker_name_check.sql");
 #[cfg(test)]
 const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parliament_source.sql");
+
+/// id, house, date, session_type, pdf_url, youtube_url
+type HeldSittingRow = (
+    Uuid,
+    String,
+    NaiveDate,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// The lowest name score at which a speaker is linked by name.
 const NAME_MATCH_MIN_SCORE: f64 = 0.45;
@@ -231,6 +242,116 @@ impl PostgresStore {
 
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Every sitting of a parliament, as the Parliament PDF matcher sees it.
+    /// The session comes from the latest source snapshot when it has one,
+    /// since the stored column keeps whatever the first ingest recorded.
+    pub async fn held_sittings(&self, parliament: &str) -> Result<Vec<HeldSitting>> {
+        let rows: Vec<HeldSittingRow> = sqlx::query_as(
+            r#"
+            SELECT id, house, date,
+                   COALESCE(NULLIF(raw_json->>'session_type', ''), session_type),
+                   pdf_url, youtube_url
+            FROM sittings
+            WHERE parliament = $1
+            ORDER BY date, id
+            "#,
+        )
+        .persistent(false)
+        .bind(parliament)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, house, date, session_type, pdf_url, youtube_url)| {
+                let house = match house.as_str() {
+                    "National Assembly" => House::NationalAssembly,
+                    "Senate" => House::Senate,
+                    _ => return None,
+                };
+                Some(HeldSitting {
+                    id,
+                    house,
+                    date,
+                    session_type: known_session(session_type.as_deref()),
+                    pdf_url,
+                    youtube_url,
+                })
+            })
+            .collect())
+    }
+
+    /// Give a sitting the video Parliament's listing links, if it has none.
+    /// Returns whether it was set.
+    pub async fn set_sitting_youtube_url(
+        &self,
+        sitting_id: Uuid,
+        youtube_url: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE sittings SET youtube_url = $2 WHERE id = $1 AND youtube_url IS NULL",
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .bind(youtube_url)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// The sittings each Parliament PDF already attached to, by external key.
+    pub async fn parliament_pdf_sittings(&self) -> Result<HashMap<String, Uuid>> {
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT ss.external_key, ss.sitting_id
+            FROM sitting_sources ss
+            JOIN data_sources ds ON ds.id = ss.data_source_id
+            WHERE ds.source_key = $1 AND ss.external_key IS NOT NULL
+            "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Record a Parliament PDF as a source of `sitting_id`. A PDF already
+    /// recorded keeps the sitting it has; only its metadata and last-seen
+    /// time change. Returns the sitting the PDF is attached to.
+    pub async fn attach_parliament_pdf(
+        &self,
+        sitting_id: Uuid,
+        pdf_url: &str,
+        metadata: &serde_json::Value,
+    ) -> Result<Uuid> {
+        let identity = SittingSourceIdentity::parliament_pdf(pdf_url);
+        let (attached,): (Uuid,) = sqlx::query_as(
+            r#"
+            INSERT INTO sitting_sources
+                (sitting_id, data_source_id, external_key, source_url, normalized_url, raw_metadata)
+            SELECT $1, id, $2, $3, $4, $5
+            FROM data_sources
+            WHERE source_key = $6
+            ON CONFLICT (data_source_id, external_key) WHERE external_key IS NOT NULL
+            DO UPDATE SET
+                source_url   = EXCLUDED.source_url,
+                raw_metadata = EXCLUDED.raw_metadata,
+                last_seen_at = now()
+            RETURNING sitting_id
+            "#,
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .bind(identity.external_key.as_deref())
+        .bind(&identity.source_url)
+        .bind(&identity.normalized_url)
+        .bind(metadata)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(attached)
     }
 
     async fn upsert_sitting_in_tx(

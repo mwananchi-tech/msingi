@@ -37,7 +37,7 @@ PIPELINE_FLAGS = --database-url $(DATABASE_URL) $(if $(METRICS_URL),--metrics-ur
 .PHONY: build check fmt sync-types ingest ingest-with-profiles enrich-bill-mentions enrich-bill-journeys \
         enrich-bill-speakers enrich-topics enrich-topic-speakers enrich-sittings \
         enrich-youtube enrich-standings enrich-bill-stages enrich-bill-documents enrich-bill-names \
-        enrich-speaker-links enrich-news-feeds enrich-news \
+        enrich-speaker-links enrich-news-feeds enrich-news parliament-sources \
         enrich-all \
         db-pull db-push \
         metrics-up metrics-down metrics-logs
@@ -149,6 +149,11 @@ enrich-bill-names: build
 # relink the ones that contradict it. No LLM, no scrape.
 enrich-speaker-links: build
 	$(PIPELINE) $(PIPELINE_FLAGS) enrich speaker-links
+
+# Attach the Hansard PDFs listed on parliament.go.ke to the sittings they
+# record. No LLM. Add DRY_RUN=1 to report without attaching.
+parliament-sources: build
+	$(PIPELINE) $(PIPELINE_FLAGS) parliament-sources --parliament $(or $(PARLIAMENT),13th-parliament) $(if $(DRY_RUN),--dry-run,)
 
 # Stories from Kenyan outlets' RSS feeds. No LLM. Feeds only hold the last
 # day or so, so this runs every few hours in CI.

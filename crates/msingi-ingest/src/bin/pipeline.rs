@@ -45,6 +45,122 @@ enum Command {
     Ingest(IngestCmd),
     /// Generate AI summaries for bills, topics, and sittings
     Enrich(EnrichCmd),
+    /// Attach the Hansard PDFs Parliament lists on parliament.go.ke to the
+    /// sittings they record. Needs no LLM.
+    ParliamentSources(ParliamentSourcesCmd),
+}
+
+#[derive(Args)]
+struct ParliamentSourcesCmd {
+    /// Parliament whose listings to read
+    #[arg(long, default_value = "13th-parliament")]
+    parliament: String,
+
+    /// Only this House (default: both)
+    #[arg(long, value_enum)]
+    house: Option<HouseArg>,
+
+    /// Match and report without attaching anything
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Write the full report as JSON to this file
+    #[arg(long)]
+    report: Option<std::path::PathBuf>,
+}
+
+#[derive(ValueEnum, Clone, Copy)]
+enum HouseArg {
+    Na,
+    Senate,
+}
+
+impl ParliamentSourcesCmd {
+    async fn run(&self, scraper: &HansardScraper, store: &PostgresStore) {
+        use msingi::House;
+        use msingi_ingest::parliament_sources::{PARLIAMENT_SOURCE_KEY, attach_parliament_pdfs};
+        use msingi_ingest::store::{IngestionRunCompletion, IngestionRunStatus};
+
+        let houses = match self.house {
+            Some(HouseArg::Na) => vec![House::NationalAssembly],
+            Some(HouseArg::Senate) => vec![House::Senate],
+            None => vec![House::NationalAssembly, House::Senate],
+        };
+        let run_id = store
+            .start_ingestion_run(
+                PARLIAMENT_SOURCE_KEY,
+                serde_json::json!({
+                    "operation": "parliament_sources",
+                    "parliament": self.parliament,
+                    "dry_run": self.dry_run,
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                log::error!("parliament-sources: could not record the run: {e}");
+                process::exit(1);
+            });
+
+        let report =
+            match attach_parliament_pdfs(scraper, store, &self.parliament, &houses, self.dry_run)
+                .await
+            {
+                Ok(report) => report,
+                Err(error) => {
+                    log::error!("parliament-sources failed: {error}");
+                    let completion = IngestionRunCompletion {
+                        status: IngestionRunStatus::Failed,
+                        discovered: 0,
+                        processed: 0,
+                        succeeded: 0,
+                        skipped: 0,
+                        failed: 0,
+                        error_message: Some(error.to_string()),
+                        error_metadata: serde_json::json!({}),
+                    };
+                    if let Err(e) = store.finish_ingestion_run(run_id, &completion).await {
+                        log::error!("parliament-sources: could not finish the run: {e}");
+                    }
+                    process::exit(1);
+                }
+            };
+
+        log::info!(
+            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} session conflicts, {} cover errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed",
+            report.listed,
+            report.attached_total(),
+            report.attached,
+            report.already_attached,
+            report.unmatched.len(),
+            report.ambiguous.len(),
+            report.session_conflicts.len(),
+            report.cover_errors.len(),
+            report.skipped_rows.len(),
+            report.only_held_days.len(),
+            report.videos_set,
+            report.videos_already,
+            report.videos_differ.len(),
+            report.videos_unconfirmed.len(),
+        );
+        if let Some(path) = &self.report {
+            match serde_json::to_vec_pretty(&report) {
+                Ok(json) => {
+                    if let Err(e) = std::fs::write(path, json) {
+                        log::error!(
+                            "parliament-sources: could not write {}: {e}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(e) => log::error!("parliament-sources: could not encode the report: {e}"),
+            }
+        }
+        let completion = report.completion();
+        if let Err(e) = store.finish_ingestion_run(run_id, &completion).await {
+            log::error!("parliament-sources: could not finish the run: {e}");
+            process::exit(1);
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1450,5 +1566,6 @@ async fn main() {
             };
             cmd.run(&pipeline).await;
         }
+        Command::ParliamentSources(cmd) => cmd.run(&scraper, &store).await,
     }
 }

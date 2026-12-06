@@ -246,3 +246,13 @@ pub struct MemberProfile {
     pub activity: Vec<ParliamentaryActivity>,
     pub activity_pages: u32,
 }
+
+/// What a Hansard PDF's first page says about its sitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HansardPdfCover {
+    pub house: House,
+    pub date: NaiveDate,
+    /// When the House met ("The House met at 2.30 p.m."), if printed.
+    pub start_time: Option<NaiveTime>,
+}
