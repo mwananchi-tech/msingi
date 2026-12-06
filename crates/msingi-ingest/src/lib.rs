@@ -6,6 +6,7 @@ pub mod error;
 pub mod extract;
 pub mod metrics;
 pub mod news;
+pub mod parliament_sources;
 pub mod pipeline;
 pub mod postgres;
 pub mod store;

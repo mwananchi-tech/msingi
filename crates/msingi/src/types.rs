@@ -8,7 +8,7 @@ use ts_rs::TS;
 #[error("Invalid house '{0}'. Accepted values: 'senate', 'national_assembly', 'na'")]
 pub struct HouseParseError(String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 #[ts(rename_all = "snake_case")]
