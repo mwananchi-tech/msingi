@@ -1,0 +1,259 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use reqwest::Client;
+
+use super::listing::{FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows};
+use super::types::{
+    ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
+};
+use crate::types::House;
+
+/// Pause between listing requests, so a crawl sends at most one a second.
+const REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A listing filter has never had more than about 25 pages. A crawl that
+/// runs far past that is paging through something else.
+const MAX_PAGES: u32 = 200;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScraperError {
+    #[error("HTTP request failed: {0}")]
+    HttpError(#[from] reqwest::Error),
+    #[error("parliament.go.ke has no Hansard listing for '{0}'")]
+    UnknownParliament(String),
+    #[error("Stopped after {0} listing pages without reaching the last one")]
+    TooManyPages(u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct WebScraper {
+    client: Client,
+    base_url: String,
+    interval: Duration,
+}
+
+impl WebScraper {
+    pub fn new() -> Result<Self, ScraperError> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent(format!(
+                "{}/{}",
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()?;
+        Ok(Self {
+            client,
+            base_url: super::BASE_URL.to_string(),
+            interval: REQUEST_INTERVAL,
+        })
+    }
+
+    /// Every Hansard one House lists for one parliament, such as
+    /// `13th-parliament`, newest first.
+    ///
+    /// Pages through each of the listing's filter values for that parliament
+    /// until a page has no next link or no rows not already seen.
+    pub async fn fetch_hansard_listings(
+        &self,
+        house: House,
+        parliament: &str,
+    ) -> Result<ParliamentHansardCrawl, ScraperError> {
+        let filters = parliament_filter_values(parliament)
+            .ok_or_else(|| ScraperError::UnknownParliament(parliament.to_string()))?;
+        let mut collector = Collector::new(house, parliament);
+        let mut requests = 0u32;
+        for filter in filters {
+            for page in 0.. {
+                if page >= MAX_PAGES {
+                    return Err(ScraperError::TooManyPages(page));
+                }
+                if requests > 0 {
+                    tokio::time::sleep(self.interval).await;
+                }
+                requests += 1;
+                let url = format!(
+                    "{}{}?field_parliament_value={filter}&page={page}",
+                    self.base_url,
+                    listing_path(house)
+                );
+                log::info!("Fetching Parliament Hansard listing: {url}");
+                let html = self
+                    .client
+                    .get(&url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                let added = collector.add_page(parse_listing_rows(&html));
+                if added == 0 || !has_next_page(&html) {
+                    break;
+                }
+            }
+        }
+        Ok(collector.finish())
+    }
+}
+
+fn listing_path(house: House) -> &'static str {
+    match house {
+        House::NationalAssembly => "/the-national-assembly/house-business/hansard",
+        House::Senate => "/the-senate/Hansard",
+    }
+}
+
+/// The listing's `field_parliament_value` filters that hold a parliament's
+/// Hansards. Uploads from the 12th Parliament are spread over the years it
+/// sat.
+fn parliament_filter_values(parliament: &str) -> Option<&'static [&'static str]> {
+    match parliament {
+        "11th-parliament" => Some(&["2013"]),
+        "12th-parliament" => Some(&["2017", "2018", "2019", "2020", "2021"]),
+        "13th-parliament" => Some(&["2022"]),
+        _ => None,
+    }
+}
+
+/// Turns listing rows into listings, dropping rows already seen.
+struct Collector {
+    house: House,
+    parliament: String,
+    seen_urls: HashSet<String>,
+    seen_files: HashSet<String>,
+    crawl: ParliamentHansardCrawl,
+}
+
+impl Collector {
+    fn new(house: House, parliament: &str) -> Self {
+        Self {
+            house,
+            parliament: parliament.to_string(),
+            seen_urls: HashSet::new(),
+            seen_files: HashSet::new(),
+            crawl: ParliamentHansardCrawl::default(),
+        }
+    }
+
+    /// Add a page's rows and return how many were new.
+    fn add_page(&mut self, rows: Vec<ListingRow>) -> usize {
+        let mut added = 0;
+        for row in rows {
+            if !self.seen_urls.insert(row.pdf_url.clone()) {
+                continue;
+            }
+            added += 1;
+            let skip = |file_name: String, reason| SkippedHansardRow {
+                pdf_url: row.pdf_url.clone(),
+                file_name,
+                reason,
+            };
+            match parse_file_name(&row.pdf_url) {
+                FileName::NotHansard { name } => self
+                    .crawl
+                    .skipped
+                    .push(skip(name, SkippedHansardReason::NotHansard)),
+                FileName::Undated { name } => self
+                    .crawl
+                    .skipped
+                    .push(skip(name, SkippedHansardReason::Undated)),
+                FileName::Hansard {
+                    name,
+                    date,
+                    session_type,
+                    dedupe_key,
+                } => {
+                    if !self.seen_files.insert(dedupe_key) {
+                        self.crawl
+                            .skipped
+                            .push(skip(name, SkippedHansardReason::Duplicate));
+                        continue;
+                    }
+                    self.crawl.listings.push(ParliamentHansardListing {
+                        house: self.house,
+                        parliament: self.parliament.clone(),
+                        date,
+                        session_type: session_type.map(str::to_string),
+                        pdf_url: row.pdf_url,
+                        file_name: name,
+                        youtube_url: row.youtube_url,
+                    });
+                }
+            }
+        }
+        added
+    }
+
+    fn finish(self) -> ParliamentHansardCrawl {
+        self.crawl
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use std::fs;
+
+    fn rows(name: &str) -> Vec<ListingRow> {
+        parse_listing_rows(
+            &fs::read_to_string(format!("fixtures/parliament/{name}")).expect("missing fixture"),
+        )
+    }
+
+    #[test]
+    fn collector_builds_listings_and_ignores_a_repeated_page() {
+        let mut collector = Collector::new(House::Senate, "13th-parliament");
+        assert_eq!(collector.add_page(rows("senate_hansard_listing")), 26);
+        assert_eq!(collector.add_page(rows("senate_hansard_listing")), 0);
+        let crawl = collector.finish();
+        assert_eq!(crawl.listings.len(), 25);
+        assert_eq!(crawl.skipped.len(), 1);
+        assert_eq!(crawl.skipped[0].reason, SkippedHansardReason::Duplicate);
+        assert!(crawl.skipped[0].pdf_url.ends_with("p.m_0.pdf"));
+        let first = &crawl.listings[0];
+        assert_eq!(first.house, House::Senate);
+        assert_eq!(first.parliament, "13th-parliament");
+        assert_eq!(first.date, NaiveDate::from_ymd_opt(2026, 12, 2).unwrap());
+        assert_eq!(first.session_type.as_deref(), Some("Afternoon Sitting"));
+        assert_eq!(
+            first.file_name,
+            "Wednesday, 2nd December, 2026 at 2.30 p.m."
+        );
+        assert_eq!(
+            first.youtube_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=DW5OCrEnmcI")
+        );
+    }
+
+    #[test]
+    fn collector_records_re_uploads_as_duplicates() {
+        let mut collector = Collector::new(House::NationalAssembly, "13th-parliament");
+        let url = |suffix: &str| {
+            format!(
+                "https://www.parliament.go.ke/sites/default/files/2024-05/Hansard%20Report%20-%20Tuesday%2C%2014th%20May%202024%20%28P%29{suffix}.pdf"
+            )
+        };
+        let row = |pdf_url: String| ListingRow {
+            pdf_url,
+            youtube_url: None,
+        };
+        assert_eq!(collector.add_page(vec![row(url("")), row(url("_1"))]), 2);
+        let crawl = collector.finish();
+        assert_eq!(crawl.listings.len(), 1);
+        assert_eq!(crawl.skipped.len(), 1);
+        assert_eq!(crawl.skipped[0].reason, SkippedHansardReason::Duplicate);
+    }
+
+    #[test]
+    fn every_parliament_since_2013_has_a_listing_filter() {
+        for parliament in ["11th-parliament", "12th-parliament", "13th-parliament"] {
+            assert!(
+                parliament_filter_values(parliament).is_some(),
+                "{parliament}"
+            );
+        }
+        assert!(parliament_filter_values("10th-parliament").is_none());
+    }
+}

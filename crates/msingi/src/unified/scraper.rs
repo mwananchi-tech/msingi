@@ -2,8 +2,11 @@ use chrono::NaiveDate;
 use futures::future;
 
 use crate::{
-    archive::scraper::WebScraper as ArchiveScraper, current::scraper::WebScraper as CurrentScraper,
-    slug, types::House,
+    archive::scraper::WebScraper as ArchiveScraper,
+    current::scraper::WebScraper as CurrentScraper,
+    parliament::{scraper::WebScraper as ParliamentScraper, types::ParliamentHansardCrawl},
+    slug,
+    types::House,
 };
 
 use super::types::{
@@ -64,12 +67,15 @@ pub enum ScraperError {
     Archive(#[from] crate::archive::scraper::ScraperError),
     #[error(transparent)]
     Current(#[from] crate::current::scraper::ScraperError),
+    #[error(transparent)]
+    Parliament(#[from] crate::parliament::scraper::ScraperError),
 }
 
 #[derive(Debug, Clone)]
 pub struct HansardScraper {
     archive: ArchiveScraper,
     current: CurrentScraper,
+    parliament: ParliamentScraper,
 }
 
 impl HansardScraper {
@@ -77,6 +83,7 @@ impl HansardScraper {
         Ok(Self {
             archive: ArchiveScraper::new()?,
             current: CurrentScraper::new()?,
+            parliament: ParliamentScraper::new()?,
         })
     }
 
@@ -157,6 +164,20 @@ impl HansardScraper {
                 Ok(listings)
             }
         }
+    }
+
+    /// List the Hansard PDFs one House publishes on parliament.go.ke for one
+    /// parliament (`11th-parliament`, `12th-parliament` or
+    /// `13th-parliament`), newest first. Sends at most one request a second.
+    pub async fn list_parliament_hansards(
+        &self,
+        house: House,
+        parliament: &str,
+    ) -> Result<ParliamentHansardCrawl, ScraperError> {
+        Ok(self
+            .parliament
+            .fetch_hansard_listings(house, parliament)
+            .await?)
     }
 
     /// Fetch the full transcript of a sitting by URL or slug.

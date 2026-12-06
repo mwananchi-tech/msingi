@@ -19,12 +19,15 @@ Every pipeline invocation, including `--dry-run`:
 
 ## Source routing and identity
 
-Two sources with different site generations:
+Mzalendo's two site generations, and Parliament's own site:
 
 | Source key | Base URL | Used for |
 |---|---|---|
 | `mzalendo-archive` | `info.mzalendo.com` | Sittings before **2013-03-28** (HTML parsing) |
 | `mzalendo-current` | `mzalendo.com` | Sittings on/after the cutoff (HTML listing + official PDF transcript) |
+| `parliament-go-ke` | `www.parliament.go.ke` | Registered, not yet ingested. `HansardScraper::list_parliament_hansards` lists a House's Hansard PDFs and video links for one parliament (#130); matching them to sittings comes next (#131). |
+
+Parliament's listings are paged Drupal tables, one per House, filtered by `field_parliament_value` (`2013` for the 11th Parliament, `2017` to `2021` for the 12th, `2022` for the 13th). The scraper reads only the main table, since every page repeats a sidebar of the latest documents, and sends at most one request a second. Each PDF's sitting date and session come from its hand-typed file name, so they are a hint until the PDF's cover page confirms them. Rows that are not Hansards, have no readable date, or re-upload a file already listed come back in `skipped`.
 
 `sitting_source_keys()` in `pipeline.rs` decides which source keys a sitting ingest claims: archive only if the range ends before the cutoff, current only if it starts on/after the cutoff or no dates are given, both if the range spans it. The scraper itself (`unified/scraper.rs`) routes listings the same way and merges both sources in parallel for spanning ranges.
 
