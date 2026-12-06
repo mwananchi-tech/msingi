@@ -2,7 +2,7 @@
 //!
 //! Each House publishes its Hansard as a paged list of PDFs, most with a link
 //! to the sitting's video. This module finds the sittings on those lists.
-//! Reading the PDFs is left to the transcript code in `current::pdf`.
+//! Reading the PDFs is left to the transcript code in `mzalendo::current::pdf`.
 //!
 //! Parliament also keeps every Hansard since 1995 in two DSpace
 //! repositories, one per House, which `repository` reads.
@@ -21,5 +21,5 @@ pub use scraper::{ScraperError, WebScraper as ParliamentScraper};
 /// site shows only the sitting Parliament's committees, so committees are
 /// read for this one alone.
 pub fn current_parliament() -> &'static str {
-    repository::parliament_for_date(chrono::Utc::now().date_naive())
+    crate::dates::parliament_for_date(chrono::Utc::now().date_naive())
 }

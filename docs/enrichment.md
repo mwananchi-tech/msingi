@@ -35,7 +35,7 @@ Details worth knowing:
 
 ## Scheduled runs (CI)
 
-`.github/workflows/enrich.yml` runs enrichment on a daily cron (03:00 UTC) plus manual `workflow_dispatch`. The no-LLM targets that re-read mzalendo (`bill-stages`, `bill-documents`, `bill-names`, `standings`, `committees`) run separately in `.github/workflows/mzalendo-refresh.yml`, on Mondays and Thursdays at 02:00 UTC: those facts change slowly, and twice a week keeps load on a third-party site low. Nothing is hardcoded: the database and provider come from repository configuration. There are two provider slots:
+`.github/workflows/enrich.yml` runs enrichment on a daily cron (03:00 UTC) plus manual `workflow_dispatch`. The no-LLM targets that re-read mzalendo (`kenya-law-bills`, `bill-stages`, `bill-documents`, `bill-names`, `standings`, `committees`) run separately in `.github/workflows/mzalendo-refresh.yml`, on Mondays and Thursdays at 02:00 UTC: those facts change slowly, and twice a week keeps load on a third-party site low. Nothing is hardcoded: the database and provider come from repository configuration. There are two provider slots:
 
 - **Primary** — secrets `ENRICH_DATABASE_URL` and `ENRICH_LLM_API_KEY`, variables `ENRICH_LLM_BASE_URL` and `ENRICH_LLM_MODEL`. Every target uses it by default.
 - **Secondary (optional)** — secret `ENRICH_SECONDARY_LLM_API_KEY`, variables `ENRICH_SECONDARY_LLM_BASE_URL`, `ENRICH_SECONDARY_LLM_MODEL`, and `ENRICH_SECONDARY_TARGETS` (a space-separated list of targets routed to it). Listed targets fall back to the primary when the secondary is unconfigured.
@@ -92,6 +92,7 @@ This makes every target **idempotent**: re-running skips fresh summaries and reg
 | `standings` | **No LLM.** Re-reads every member profile for the "Not currently serving" banner and records why service ended (deceased, resigned, recalled, term ended) with the date and citation | — | `members.standing_end`, `members.standing_ended_on`, `members.standing_note`, `members.standing_source_url` |
 | `bill-stages` | **No LLM.** Reads mzalendo's bill tracker and records where each bill stands (signed into law, passed, withdrawn or lapsed, still in the House) with the stage date and journey | — | `bills.tracker_url`, `bills.stage`, `bills.stage_kind`, `bills.stage_date`, `bills.stage_history` |
 | `bill-documents` | **No LLM.** Reads the parliament.go.ke file each bill's tracker page links, and whether it is the bill's own text or the Bills Tracker PDF | — | `bills.document_url`, `bills.document_kind`, `bills.document_checked_at` |
+| `kenya-law-bills` | **No LLM.** Reads every bill on Kenya Law's listing (both Houses, 2013 onward), links our bills to them, and adds the bills no Hansard we hold has debated. See [Kenya Law bills](#the-kenya-law-bills-target-no-llm) | — | `bills.kenya_law_url`, `bills.kenya_law_work`, `bills.kenya_law_date`, `bills.house`; fills a missing `year` and `bill_number`; new bills with `name_source = 'kenya-law'` |
 | `bill-names` | **No LLM.** Corrects bill names that Hansard derived from section headings ("Message Passage Of The Finance Bill"), taking the tracker's official title where it agrees, and folds the duplicate bills those wrong names created into one row | — | `bills.name`, `bills.name_source`, `bills.name_checked_at`; merged bills' debates move to the survivor |
 | `committees` | **No LLM.** Reads both Houses' committee menus on parliament.go.ke and every committee's page, for the sitting Parliament only, and stores each committee with its chair, vice chair, members (linked to our members by name) and reports. See [Committees](#the-committees-target-no-llm) | — | `committees`, `committee_members`, `committee_reports` |
 | `speaker-links` | **No LLM.** Checks every speaker's member link against the seat printed with their name ("Hon. Alice Ng'ang'a (Thika Town, UDA)"), drops the links that contradict it, and links speakers again. Member ingest runs the same pass for the parliament it imports; this runs it for every parliament we hold members for, without a scrape. See [Speaker links](#speaker-links-no-llm) | — | `speakers.member_id`; marks the speaker summaries of relinked speakers stale |
@@ -200,6 +201,50 @@ ingest and the `speaker-links` target) first clears the links the check now
 refuses and marks those speakers' `topic_speakers` and
 `bill_mention_speakers` summaries stale, since the prompts name the linked
 member. The enricher then rewrites them.
+
+## The kenya-law-bills target (no LLM)
+
+Our bills come from Hansard mentions, so the list only ever held the bills
+debated in sittings we hold, named the way debates name them. Kenya Law
+(`https://kenyalaw.org/bills/`) lists every bill both Houses have printed since
+2013, about 950, each with its House, year, date and an Akoma Ntoso link
+(`/akn/ke/bill/na/2024/45/eng@2024-11-01`); 86% of links also carry the bill's
+number. The listing stops paging at page 10, so the scraper reads one year at a
+time, a second between requests. Each bill's own page sits behind a WAF
+challenge and is not read.
+
+A Kenya Law bill links to a held bill when, in this order:
+
+1. the held bill is already linked to it (`bills.kenya_law_work`);
+2. both carry the same printed number;
+3. both have the same name and year (two held rows of one name and year, such
+   as "Finance Bill" and "Finance Bill, 2024", both take the link); or
+4. both have the same name, the held bill states no year or number, Kenya Law
+   has only one bill by that name, and that bill was published before our
+   first debate of it, in the same Parliament. Bills lapse when a Parliament
+   ends.
+
+A held number naming the other House rules a name match out. A held bill two
+Kenya Law bills would claim is left alone and reported as contested. Linking
+never renames a bill; it fills `year`, `bill_number` and `house` only where
+they are empty.
+
+Kenya Law bills that link to nothing are added. A title Kenya Law uses once and
+we hold no bill by keeps its plain name ("Online Safety Bill"), so a later
+Hansard mention lands on it. A recurring title gets its year ("Finance Bill,
+2019"), and two bills of one title and year get their number or House as well,
+so a later debate of the same title never lands on an old bill.
+
+`bill-names` treats rows linked to two different Kenya Law bills as two bills,
+copies the Kenya Law link onto the survivor when it merges, and never merges an
+undated row into a bill from an earlier Parliament.
+
+On a copy of prod (375 bills): 937 listed, 169 linked (104 by number, 43 by
+name and year, 22 by name only), 761 added, 6 contested (two bills of one
+title and year, such as the two 2022 Statute Law (Miscellaneous Amendments)
+Bills, against a held row with no number), 1 duplicate entry. A second run
+links all 930 again and adds nothing. The run is recorded in `ingestion_runs`
+under `kenya-law` and is `partial` while any bill is contested.
 
 ## The committees target (no LLM)
 

@@ -36,7 +36,7 @@ PIPELINE_FLAGS = --database-url $(DATABASE_URL) $(if $(METRICS_URL),--metrics-ur
 
 .PHONY: build check fmt sync-types ingest ingest-with-profiles enrich-bill-mentions enrich-bill-journeys \
         enrich-bill-speakers enrich-topics enrich-topic-speakers enrich-sittings \
-        enrich-youtube enrich-standings enrich-bill-stages enrich-bill-documents enrich-bill-names enrich-committees \
+        enrich-youtube enrich-standings enrich-bill-stages enrich-bill-documents enrich-bill-names enrich-kenya-law-bills enrich-committees \
         enrich-speaker-links enrich-news-feeds enrich-news parliament-sources \
         enrich-all \
         db-pull db-push \
@@ -145,6 +145,11 @@ enrich-bill-documents: build
 enrich-bill-names: build
 	$(PIPELINE) $(PIPELINE_FLAGS) enrich bill-names --concurrency $(CONCURRENCY)
 
+# Link bills to Kenya Law's listing and add the bills no Hansard we hold has
+# debated. No LLM.
+enrich-kenya-law-bills: build
+	$(PIPELINE) $(PIPELINE_FLAGS) enrich kenya-law-bills
+
 # Committees, their members and reports from parliament.go.ke, for the
 # sitting Parliament only. No LLM.
 enrich-committees: build
@@ -173,7 +178,7 @@ enrich-news: build
 		--model $(MODEL) \
 		--news-limit $(NEWS_LIMIT) $(ENRICH_FLAGS)
 
-enrich-all: enrich-youtube enrich-standings enrich-bill-stages enrich-bill-documents \
+enrich-all: enrich-youtube enrich-standings enrich-kenya-law-bills enrich-bill-stages enrich-bill-documents \
             enrich-bill-names enrich-committees enrich-speaker-links \
             enrich-bill-mentions \
             enrich-bill-journeys enrich-bill-speakers enrich-topics enrich-topic-speakers \

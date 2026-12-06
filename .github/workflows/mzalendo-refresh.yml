@@ -7,13 +7,16 @@ name: Mzalendo refresh
 #   bill-documents  each tracker page's linked parliament.go.ke document
 #   bill-names      official titles from the tracker; folds duplicate bills
 #   standings       every member profile: why and when service ended
+#   kenya-law-bills kenyalaw.org's bill listing: links our bills to it and
+#                   adds the bills no Hansard we hold has debated (#151)
 #   committees      parliament.go.ke's committees, their members and
 #                   reports, for the sitting Parliament (#152)
 #
 # These facts change slowly (members rarely leave mid-term, bills move when
 # Parliament sits), so twice a week is enough and keeps load on a
-# third-party site low. bill-stages runs first because the other bill
-# targets read the tracker links it stores.
+# third-party site low. kenya-law-bills runs first so the tracker can match
+# the bills it adds, then bill-stages, because the other bill targets read
+# the tracker links it stores.
 #
 # Needs only the shared ENRICH_DATABASE_URL secret. Exits with a notice when
 # it is not configured. Every target is idempotent.
@@ -25,6 +28,10 @@ on:
     # One checkbox per target, all ticked by default. A scheduled run runs
     # all of them.
     inputs:
+      kenya_law_bills:
+        description: "kenya-law-bills"
+        type: boolean
+        default: true
       bill_stages:
         description: "bill-stages"
         type: boolean
@@ -73,6 +80,7 @@ jobs:
       - name: Refresh from mzalendo
         env:
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          RUN_KENYA_LAW_BILLS: ${{ github.event_name != 'workflow_dispatch' || inputs.kenya_law_bills }}
           RUN_BILL_STAGES: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_stages }}
           RUN_BILL_DOCUMENTS: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_documents }}
           RUN_BILL_NAMES: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_names }}
@@ -85,7 +93,7 @@ jobs:
             exit 0
           fi
           failed=0
-          for target in bill-stages bill-documents bill-names standings committees; do
+          for target in kenya-law-bills bill-stages bill-documents bill-names standings committees; do
             flag="RUN_$(echo "$target" | tr 'a-z-' 'A-Z_')"
             [ "${!flag:-false}" = "true" ] || continue
             echo "::group::refresh $target"
