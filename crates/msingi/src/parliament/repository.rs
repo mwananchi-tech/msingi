@@ -19,7 +19,7 @@ use super::listing::{session_type, sitting_date};
 use super::types::{
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
-use crate::dates::weekday_matches;
+use crate::dates::{parliament_for_date, weekday_matches};
 use crate::types::House;
 
 /// Reports per search request. The repositories take about 11 seconds for
@@ -172,23 +172,6 @@ fn parliament_from_collection(name: &str) -> Option<String> {
     PARLIAMENT_COLLECTION
         .captures(name)
         .map(|c| format!("{}-parliament", c[1].to_lowercase()))
-}
-
-/// The parliament sitting on a date, by the first sitting of each.
-fn parliament_for_date(date: NaiveDate) -> &'static str {
-    const FIRST_SITTINGS: [(i32, u32, u32, &str); 6] = [
-        (2022, 9, 8, "13th-parliament"),
-        (2017, 8, 31, "12th-parliament"),
-        (2013, 3, 28, "11th-parliament"),
-        (2008, 1, 15, "10th-parliament"),
-        (2003, 1, 1, "9th-parliament"),
-        (1998, 1, 1, "8th-parliament"),
-    ];
-    FIRST_SITTINGS
-        .iter()
-        .find(|(y, m, d, _)| NaiveDate::from_ymd_opt(*y, *m, *d).is_some_and(|first| date >= first))
-        .map(|(_, _, _, parliament)| *parliament)
-        .unwrap_or("7th-parliament")
 }
 
 /// The content link of the report's PDF in its ORIGINAL bundle.

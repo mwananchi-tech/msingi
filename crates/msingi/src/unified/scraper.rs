@@ -4,6 +4,7 @@ use futures::future;
 use crate::{
     archive::scraper::WebScraper as ArchiveScraper,
     current::scraper::WebScraper as CurrentScraper,
+    kenya_law::{scraper::WebScraper as KenyaLawScraper, types::KenyaLawBill},
     parliament::{scraper::WebScraper as ParliamentScraper, types::ParliamentHansardCrawl},
     slug,
     types::House,
@@ -69,6 +70,8 @@ pub enum ScraperError {
     Current(#[from] crate::current::scraper::ScraperError),
     #[error(transparent)]
     Parliament(#[from] crate::parliament::scraper::ScraperError),
+    #[error(transparent)]
+    KenyaLaw(#[from] crate::kenya_law::scraper::ScraperError),
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +79,7 @@ pub struct HansardScraper {
     archive: ArchiveScraper,
     current: CurrentScraper,
     parliament: ParliamentScraper,
+    kenya_law: KenyaLawScraper,
 }
 
 impl HansardScraper {
@@ -84,6 +88,7 @@ impl HansardScraper {
             archive: ArchiveScraper::new()?,
             current: CurrentScraper::new()?,
             parliament: ParliamentScraper::new()?,
+            kenya_law: KenyaLawScraper::new()?,
         })
     }
 
@@ -195,6 +200,12 @@ impl HansardScraper {
     /// page. The PDF must be on Parliament's or mzalendo's hosts.
     pub async fn read_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
         Ok(self.current.fetch_pdf_cover(pdf_url).await?)
+    }
+
+    /// Every bill on Kenya Law's listing, from both Houses since 2013, oldest
+    /// year first. Pages one year at a time, a second between requests.
+    pub async fn list_kenya_law_bills(&self) -> Result<Vec<KenyaLawBill>, ScraperError> {
+        Ok(self.kenya_law.fetch_bills().await?)
     }
 
     /// Fetch the full transcript of a sitting by URL or slug.
