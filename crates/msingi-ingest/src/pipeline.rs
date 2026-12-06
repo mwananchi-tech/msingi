@@ -77,6 +77,10 @@ impl<S: DataStore> IngestPipeline<S> {
         &self.store
     }
 
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
     /// Ingest a single fully-fetched sitting. This is the core unit of work;
     /// all other ingest methods funnel through here.
     async fn ingest_sitting(
