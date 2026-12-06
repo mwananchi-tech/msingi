@@ -1,10 +1,14 @@
 pub(crate) mod archive;
 pub(crate) mod current;
 pub mod dates;
+pub(crate) mod parliament;
 pub mod slug;
 pub mod types;
 pub mod unified;
 
+pub use parliament::types::{
+    ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
+};
 pub use types::House;
 pub use unified::scraper::{HansardScraper, ScraperError};
 pub use unified::types::{

@@ -62,6 +62,8 @@ const SPEAKER_SEATS_MIGRATION: &str = include_str!("../migrations/0029_speaker_s
 #[cfg(test)]
 const SPEAKER_NAME_CHECK_MIGRATION: &str =
     include_str!("../migrations/0030_speaker_name_check.sql");
+#[cfg(test)]
+const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parliament_source.sql");
 
 /// The lowest name score at which a speaker is linked by name.
 const NAME_MATCH_MIN_SCORE: f64 = 0.45;
@@ -129,6 +131,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0029_speaker_seats.sql"),
     "\n",
     include_str!("../migrations/0030_speaker_name_check.sql"),
+    "\n",
+    include_str!("../migrations/0031_parliament_source.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -2785,10 +2789,11 @@ mod tests {
         FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
         INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
         MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS, NEWS_MIGRATION,
-        SITTING_PARLIAMENT_MIGRATION, SITTING_SECTION_TIMESTAMPS_MIGRATION,
-        SITTING_TRANSCRIPT_SEGMENTS_MIGRATION, SITTING_YOUTUBE_TRANSCRIPT_MIGRATION,
-        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, SPEAKER_NAME_CHECK_MIGRATION,
-        SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
+        PARLIAMENT_SOURCE_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
+        SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
+        SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
+        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
+        UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -2838,7 +2843,9 @@ mod tests {
         assert!(news_position < speaker_seats_position);
         let speaker_name_check_position = MIGRATIONS.find(SPEAKER_NAME_CHECK_MIGRATION).unwrap();
         assert!(speaker_seats_position < speaker_name_check_position);
-        assert!(MIGRATIONS.ends_with(SPEAKER_NAME_CHECK_MIGRATION));
+        let parliament_source_position = MIGRATIONS.find(PARLIAMENT_SOURCE_MIGRATION).unwrap();
+        assert!(speaker_name_check_position < parliament_source_position);
+        assert!(MIGRATIONS.ends_with(PARLIAMENT_SOURCE_MIGRATION));
     }
 
     #[test]
