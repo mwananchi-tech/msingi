@@ -524,6 +524,14 @@ pub trait DataStore: Send + Sync {
     /// comparison share one normalizer.
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>>;
 
+    /// Stored sittings in a date range, as (parliament, transcript JSON),
+    /// oldest first, for rebuilding what is extracted from them.
+    async fn stored_sittings(
+        &self,
+        start: Option<chrono::NaiveDate>,
+        end: Option<chrono::NaiveDate>,
+    ) -> Result<Vec<(String, serde_json::Value)>>;
+
     /// Record a bill's tracker stage and journey. Fresh tracker data is
     /// truth, so these columns are replaced rather than coalesced.
     async fn store_bill_tracker(
