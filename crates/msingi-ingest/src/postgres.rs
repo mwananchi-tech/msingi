@@ -59,6 +59,17 @@ const BILL_NAME_MIGRATION: &str = include_str!("../migrations/0027_bill_name.sql
 const NEWS_MIGRATION: &str = include_str!("../migrations/0028_news.sql");
 #[cfg(test)]
 const SPEAKER_SEATS_MIGRATION: &str = include_str!("../migrations/0029_speaker_seats.sql");
+#[cfg(test)]
+const SPEAKER_NAME_CHECK_MIGRATION: &str =
+    include_str!("../migrations/0030_speaker_name_check.sql");
+
+/// The lowest name score at which a speaker is linked by name.
+const NAME_MATCH_MIN_SCORE: f64 = 0.45;
+
+/// The lowest name score at which a speaker whose profile link was rejected
+/// or found no member, and whose name states no seat, is linked by name.
+/// Nothing else checks such a match, so only a near-exact name will do.
+const UNSEATED_LINK_NAME_MATCH_MIN_SCORE: f64 = 0.9;
 
 const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0001_init.sql"),
@@ -116,6 +127,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0028_news.sql"),
     "\n",
     include_str!("../migrations/0029_speaker_seats.sql"),
+    "\n",
+    include_str!("../migrations/0030_speaker_name_check.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -376,18 +389,27 @@ impl PostgresStore {
                     member_id = Some(*candidate);
                 }
             }
-            // Speakers without a profile link are matched by name. So are
-            // speakers whose link was rejected or found no member, when their
-            // name states a seat for the match to check against.
-            let match_by_name = member_id.is_none()
-                && name.len() > 5
-                && (url.is_none()
-                    || sqlx::query_scalar::<_, bool>("SELECT speaker_seat($1) IS NOT NULL")
+            // Speakers without a profile link are matched by name. A speaker
+            // whose profile link found no member or was rejected is only
+            // matched on a near-exact name, unless their name states a seat
+            // for the match to check.
+            let min_score = match &url {
+                None => Some(NAME_MATCH_MIN_SCORE),
+                Some(_) if member_id.is_some() => None,
+                Some(_) => Some(
+                    if sqlx::query_scalar::<_, bool>("SELECT speaker_seat($1) IS NOT NULL")
                         .persistent(false)
                         .bind(&name)
                         .fetch_one(&mut **tx)
-                        .await?);
-            if match_by_name {
+                        .await?
+                    {
+                        NAME_MATCH_MIN_SCORE
+                    } else {
+                        UNSEATED_LINK_NAME_MATCH_MIN_SCORE
+                    },
+                ),
+            };
+            if let Some(min_score) = min_score.filter(|_| member_id.is_none() && name.len() > 5) {
                 let candidates: Vec<(Uuid, f64)> = sqlx::query_as(
                     r#"
                     SELECT m.id, speaker_name_score($1, m.name) AS score
@@ -395,7 +417,7 @@ impl PostgresStore {
                     JOIN sittings s ON s.id = $2
                                    AND s.house = m.house
                                    AND s.parliament = m.parliament
-                    WHERE speaker_name_score($1, m.name) >= 0.45
+                    WHERE speaker_name_score($1, m.name) >= $3
                       AND NOT speaker_link_rejected($1, false, m.id)
                     ORDER BY score DESC
                     LIMIT 2
@@ -404,6 +426,7 @@ impl PostgresStore {
                 .persistent(false)
                 .bind(&name)
                 .bind(sitting_id)
+                .bind(min_score)
                 .fetch_all(&mut **tx)
                 .await?;
                 member_id = match candidates.as_slice() {
@@ -2191,10 +2214,10 @@ impl DataStore for PostgresStore {
         }
         let url_linked = Self::link_url_speakers_in_tx(&mut tx).await?;
 
-        // Speakers without a profile link, or whose link was rejected or
-        // found no member, are matched by name when every active appearance
+        // Unlinked speakers are matched by name when every active appearance
         // is in the same house and parliament. A speaker with a profile link
-        // is only matched this way when its name states a seat to check.
+        // that found no member or was rejected needs a near-exact name ($2),
+        // unless its name states a seat to check.
         let name_linked = sqlx::query_scalar::<_, i64>(
             r#"
             WITH speaker_houses AS (
@@ -2203,15 +2226,16 @@ impl DataStore for PostgresStore {
                 FROM speakers sp
                 JOIN sitting_speakers ss ON ss.speaker_id = sp.id AND ss.active
                 JOIN sittings s ON s.id = ss.sitting_id
-                WHERE (sp.url IS NULL OR speaker_seat(sp.name) IS NOT NULL)
-                  AND sp.member_id IS NULL
+                WHERE sp.member_id IS NULL
                   AND length(sp.name) > 5
                 GROUP BY sp.id
                 HAVING count(DISTINCT s.house) = 1
                    AND count(DISTINCT s.parliament) = 1
             ), scored AS (
                 SELECT sp.id AS speaker_id, m.id AS member_id,
-                       speaker_name_score(sp.name, m.name) AS score
+                       speaker_name_score(sp.name, m.name) AS score,
+                       CASE WHEN sp.url IS NULL OR speaker_seat(sp.name) IS NOT NULL
+                            THEN $3 ELSE $2 END AS min_score
                 FROM speakers sp
                 JOIN speaker_houses sh ON sh.speaker_id = sp.id
                 JOIN members m ON m.house = sh.house
@@ -2222,7 +2246,7 @@ impl DataStore for PostgresStore {
                        row_number() OVER (PARTITION BY speaker_id ORDER BY score DESC) AS rank,
                        lead(score) OVER (PARTITION BY speaker_id ORDER BY score DESC) AS next_score
                 FROM scored
-                WHERE score >= 0.45
+                WHERE score >= min_score
                   AND NOT speaker_link_rejected(
                       (SELECT name FROM speakers WHERE id = scored.speaker_id),
                       false, scored.member_id)
@@ -2240,6 +2264,8 @@ impl DataStore for PostgresStore {
         )
         .persistent(false)
         .bind(parliament)
+        .bind(UNSEATED_LINK_NAME_MATCH_MIN_SCORE)
+        .bind(NAME_MATCH_MIN_SCORE)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -2761,8 +2787,8 @@ mod tests {
         MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS, NEWS_MIGRATION,
         SITTING_PARLIAMENT_MIGRATION, SITTING_SECTION_TIMESTAMPS_MIGRATION,
         SITTING_TRANSCRIPT_SEGMENTS_MIGRATION, SITTING_YOUTUBE_TRANSCRIPT_MIGRATION,
-        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, SPEAKER_SEATS_MIGRATION,
-        UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
+        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, SPEAKER_NAME_CHECK_MIGRATION,
+        SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -2810,7 +2836,9 @@ mod tests {
         assert!(bill_name_position < news_position);
         let speaker_seats_position = MIGRATIONS.find(SPEAKER_SEATS_MIGRATION).unwrap();
         assert!(news_position < speaker_seats_position);
-        assert!(MIGRATIONS.ends_with(SPEAKER_SEATS_MIGRATION));
+        let speaker_name_check_position = MIGRATIONS.find(SPEAKER_NAME_CHECK_MIGRATION).unwrap();
+        assert!(speaker_seats_position < speaker_name_check_position);
+        assert!(MIGRATIONS.ends_with(SPEAKER_NAME_CHECK_MIGRATION));
     }
 
     #[test]

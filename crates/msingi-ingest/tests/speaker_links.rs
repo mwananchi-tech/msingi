@@ -117,6 +117,11 @@ async fn seat_functions_read_printed_names() {
             Some("kituicentral"),
         ),
         ("The Temporary Speaker (Hon. Martha Wangari, UDA)", None),
+        ("Hon. Peter Kaluma (Homa Bay Town)", Some("homabay")),
+        ("Hon. Peter Kaluma (Homa Bay Town (ODM)", Some("homabay")),
+        ("The Temporary Speaker (David Ochieng’)", None),
+        ("Hon. Kimani Ichung'wah (UDA)", None),
+        ("Hon. (Dr) Makali Mulu", None),
         ("Hon. Speaker", None),
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT speaker_seat($1)")
@@ -201,6 +206,9 @@ async fn repair_relinks_speakers_whose_seat_and_name_contradict_their_member() {
     )
     .await;
     let kuria = member(&pool, "Kimani Francis Kuria", "MP for Molo constituency").await;
+    let mumma = member(&pool, "Catherine Muyeka Mumma", "Nominated member").await;
+    let juma = member(&pool, "Boy Issa Juma", "Nominated member").await;
+    let ochieng = member(&pool, "Ochieng David Ouma", "MP for Ugenya constituency").await;
 
     let sitting_id: Uuid = sqlx::query_scalar(
         "INSERT INTO sittings (url, house, date, session_type, source, raw_json, parliament)
@@ -259,6 +267,26 @@ async fn repair_relinks_speakers_whose_seat_and_name_contradict_their_member() {
     )
     .await;
 
+    // No seat to check, but the name is plainly someone else's: mzalendo
+    // linked "Sen. Mumma" to Boy Issa Juma.
+    let mumma_speaker = speaker(
+        &pool,
+        sitting_id,
+        "Sen. Mumma:",
+        Some("/mps-performance/senate/test-speaker-links/boy-issa-juma/"),
+        juma,
+    )
+    .await;
+    // A presiding officer's brackets hold a person, not a seat.
+    let ochieng_chair = speaker(
+        &pool,
+        sitting_id,
+        "The Temporary Speaker (David Ochieng’)",
+        None,
+        ochieng,
+    )
+    .await;
+
     let topic_id: Uuid = sqlx::query_scalar(
         "INSERT INTO topics (sitting_id, section_type, title)
          VALUES ($1, 'test', 'Bursaries') RETURNING id",
@@ -289,6 +317,8 @@ async fn repair_relinks_speakers_whose_seat_and_name_contradict_their_member() {
     assert_eq!(linked_member(&pool, kuria_speaker).await, Some(kuria));
     assert_eq!(linked_member(&pool, wahome_speaker).await, None);
     assert_eq!(linked_member(&pool, chair_speaker).await, Some(kaluma));
+    assert_eq!(linked_member(&pool, mumma_speaker).await, Some(mumma));
+    assert_eq!(linked_member(&pool, ochieng_chair).await, Some(ochieng));
 
     let stale: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT speaker_id, summary_stale_at IS NOT NULL FROM topic_speakers WHERE topic_id = $1",
