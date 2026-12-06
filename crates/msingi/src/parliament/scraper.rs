@@ -4,11 +4,16 @@ use std::time::Duration;
 use reqwest::Client;
 
 use super::listing::{FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows};
-use super::repository::{REQUEST_TIMEOUT, merge_pages, parse_search_page, search_url};
+use super::repository::{
+    MIN_PAGE_SIZE, PAGE_SIZE, REQUEST_TIMEOUT, RepositoryPage, merge_pages, parse_search_page,
+    search_url,
+};
 use super::types::{
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
 use crate::types::House;
+use std::future::Future;
+use std::pin::Pin;
 
 /// Pause between listing requests, so a crawl sends at most one a second.
 const REQUEST_INTERVAL: Duration = Duration::from_secs(1);
@@ -106,43 +111,72 @@ impl WebScraper {
 impl WebScraper {
     /// Every report in a House's Hansard repository, oldest first: since
     /// 1995 for the National Assembly, 2013 for the Senate. Sends one
-    /// request at a time, fifty reports each, a second apart.
+    /// request at a time, forty reports each, a second apart.
     pub async fn fetch_repository_hansards(
         &self,
         house: House,
     ) -> Result<ParliamentHansardCrawl, ScraperError> {
         let mut pages = Vec::new();
-        let mut total_pages = 1;
-        let mut page = 0;
-        while page < total_pages {
-            if page >= MAX_PAGES {
-                return Err(ScraperError::TooManyPages(page));
+        let mut total = PAGE_SIZE;
+        let mut start = 0;
+        while start < total {
+            if start / PAGE_SIZE >= MAX_PAGES {
+                return Err(ScraperError::TooManyPages(start / PAGE_SIZE));
             }
-            if page > 0 {
+            if start > 0 {
                 tokio::time::sleep(self.interval).await;
             }
-            let url = search_url(house, page);
-            log::info!("Fetching Hansard repository page: {url}");
-            let json = self.get_repository_page(&url).await?;
-            let parsed = parse_search_page(house, &json).map_err(ScraperError::InvalidResponse)?;
-            total_pages = parsed.total_pages;
-            let empty = parsed.listings.is_empty() && parsed.skipped.is_empty();
-            pages.push(parsed);
+            let page = self.fetch_repository_block(house, start, PAGE_SIZE).await?;
+            total = page.total_reports;
+            let empty = page.listings.is_empty() && page.skipped.is_empty();
+            pages.push(page);
             if empty {
                 break;
             }
-            page += 1;
+            start += PAGE_SIZE;
         }
         Ok(merge_pages(pages))
+    }
+
+    /// The `size` reports from `start`. A block the repository keeps failing
+    /// to answer is fetched as two halves, down to `MIN_PAGE_SIZE`.
+    fn fetch_repository_block(
+        &self,
+        house: House,
+        start: u32,
+        size: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<RepositoryPage, ScraperError>> + Send + '_>> {
+        Box::pin(async move {
+            let url = search_url(house, start, size);
+            log::info!("Fetching Hansard repository page: {url}");
+            match self.get_repository_page(&url).await {
+                Ok(json) => parse_search_page(house, &json).map_err(ScraperError::InvalidResponse),
+                Err(error) if size > MIN_PAGE_SIZE => {
+                    log::warn!("Splitting Hansard repository page {url}: {error}");
+                    let half = size / 2;
+                    let first = self.fetch_repository_block(house, start, half).await?;
+                    tokio::time::sleep(self.interval).await;
+                    let second = self
+                        .fetch_repository_block(house, start + half, half)
+                        .await?;
+                    Ok(RepositoryPage {
+                        total_reports: first.total_reports.max(second.total_reports),
+                        listings: first.listings.into_iter().chain(second.listings).collect(),
+                        skipped: first.skipped.into_iter().chain(second.skipped).collect(),
+                    })
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 }
 
 impl WebScraper {
     /// A repository search page. The repositories now and then take over a
-    /// minute to answer, so a slow or failed request is tried again, up to
-    /// three times, after a growing pause.
+    /// minute to answer, so a slow or failed request is tried once more
+    /// after a pause.
     async fn get_repository_page(&self, url: &str) -> Result<String, ScraperError> {
-        const ATTEMPTS: u32 = 3;
+        const ATTEMPTS: u32 = 2;
         let mut attempt = 1;
         loop {
             let result = async {

@@ -7,7 +7,7 @@
 //!
 //! The search endpoint returns a page of reports with their PDFs embedded
 //! (`embed=bundles/bitstreams`) and the collection each belongs to
-//! (`embed=owningCollection`), so one request covers fifty reports.
+//! (`embed=owningCollection`), so one request covers forty reports.
 
 use std::sync::LazyLock;
 
@@ -23,11 +23,9 @@ use crate::dates::weekday_matches;
 use crate::types::House;
 
 /// Reports per search request. The repositories take about 11 seconds for
-/// a page of 50 with its PDFs embedded, and over 35 for a page of 100.
-pub(super) const PAGE_SIZE: u32 = 50;
-
-/// How long one search request may take.
-pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// a page of 50 with its PDFs embedded, over 35 for a page of 100, and now
+/// and then far longer; a page that keeps failing is fetched in halves.
+pub(super) const PAGE_SIZE: u32 = 40;
 
 static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b")
@@ -38,6 +36,12 @@ static PARLIAMENT_COLLECTION: LazyLock<Regex> = LazyLock::new(|| {
         .expect("invalid parliament collection regex")
 });
 
+/// The smallest page a failing page is split into.
+pub(super) const MIN_PAGE_SIZE: u32 = 5;
+
+/// How long one search request may take.
+pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// The repository site for a House.
 pub(super) fn repository_host(house: House) -> &'static str {
     match house {
@@ -46,11 +50,13 @@ pub(super) fn repository_host(house: House) -> &'static str {
     }
 }
 
-/// The search URL for one page of a House's reports, oldest first.
-pub(super) fn search_url(house: House, page: u32) -> String {
+/// The search URL for the `size` reports starting at report `start`, oldest
+/// first. `start` must be a multiple of `size`.
+pub(super) fn search_url(house: House, start: u32, size: u32) -> String {
     format!(
-        "{}/server/api/discover/search/objects?dsoType=ITEM&sort=dc.date.issued,ASC&size={PAGE_SIZE}&page={page}&embed=bundles/bitstreams&embed=owningCollection",
-        repository_host(house)
+        "{}/server/api/discover/search/objects?dsoType=ITEM&sort=dc.date.issued,ASC&size={size}&page={}&embed=bundles/bitstreams&embed=owningCollection",
+        repository_host(house),
+        start / size
     )
 }
 
@@ -59,19 +65,19 @@ pub(super) fn search_url(house: House, page: u32) -> String {
 pub(super) struct RepositoryPage {
     pub listings: Vec<ParliamentHansardListing>,
     pub skipped: Vec<SkippedHansardRow>,
-    /// The number of pages the search has, from the page's own count.
-    pub total_pages: u32,
+    /// The number of reports the search holds, from the page's own count.
+    pub total_reports: u32,
 }
 
 /// Parse a page of a repository search.
 pub(super) fn parse_search_page(house: House, json: &str) -> Result<RepositoryPage, String> {
     let root: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let result = &root["_embedded"]["searchResult"];
-    let total_pages = result["page"]["totalPages"]
+    let total_reports = result["page"]["totalElements"]
         .as_u64()
-        .ok_or("search result has no page count")? as u32;
+        .ok_or("search result has no report count")? as u32;
     let mut page = RepositoryPage {
-        total_pages,
+        total_reports,
         ..Default::default()
     };
     let objects = result["_embedded"]["objects"]
@@ -219,7 +225,7 @@ fn first_value<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
     values(item, field).next()
 }
 
-/// Gather pages into one crawl.
+/// Gather pages into one crawl, in order.
 pub(super) fn merge_pages(
     pages: impl IntoIterator<Item = RepositoryPage>,
 ) -> ParliamentHansardCrawl {
@@ -249,7 +255,7 @@ mod tests {
     #[test]
     fn national_assembly_reports_from_1995_parse_with_their_pdfs() {
         let page = page(House::NationalAssembly, "repository_national_assembly_1995");
-        assert_eq!(page.total_pages, 352);
+        assert_eq!(page.total_reports, 3515);
         assert_eq!(page.listings.len(), 10);
         assert!(page.skipped.is_empty());
 
@@ -325,7 +331,7 @@ mod tests {
     fn a_page_past_the_end_is_empty() {
         let page = page(House::Senate, "repository_senate_past_last_page");
         assert!(page.listings.is_empty());
-        assert_eq!(page.total_pages, 133);
+        assert_eq!(page.total_reports, 1330);
     }
 
     #[test]
@@ -358,5 +364,20 @@ mod tests {
             parliament_from_collection("Annual State Openning Sittings"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    #[test]
+    fn halves_of_a_page_ask_for_the_same_reports() {
+        let whole = search_url(House::Senate, 80, 40);
+        assert!(whole.contains("size=40&page=2&"));
+        assert!(search_url(House::Senate, 80, 20).contains("size=20&page=4&"));
+        assert!(search_url(House::Senate, 100, 20).contains("size=20&page=5&"));
+        assert_eq!(PAGE_SIZE % MIN_PAGE_SIZE, 0);
+        assert!((PAGE_SIZE / MIN_PAGE_SIZE).is_power_of_two());
     }
 }
