@@ -22,7 +22,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
 use msingi::dates::parliament_for_date;
-use msingi::{HansardScraper, House, KenyaLawBill};
+use msingi::kenya_law::KenyaLawScraper;
+use msingi::{House, KenyaLawBill};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -336,7 +337,7 @@ fn describe(bill: &KenyaLawBill) -> String {
 /// Read Kenya Law's listing, link our bills to it and add the rest. A dry
 /// run plans the same and writes nothing but the run record.
 pub async fn sync_kenya_law_bills(
-    scraper: &HansardScraper,
+    scraper: &KenyaLawScraper,
     store: &PostgresStore,
     dry_run: bool,
 ) -> Result<KenyaLawReport> {
@@ -365,11 +366,11 @@ pub async fn sync_kenya_law_bills(
 }
 
 async fn sync(
-    scraper: &HansardScraper,
+    scraper: &KenyaLawScraper,
     store: &PostgresStore,
     dry_run: bool,
 ) -> Result<KenyaLawReport> {
-    let listed = scraper.list_kenya_law_bills().await?;
+    let listed = scraper.fetch_bills().await?;
     let held = store.held_bills().await?;
     let mut report = KenyaLawReport {
         listed: listed.len() as u64,

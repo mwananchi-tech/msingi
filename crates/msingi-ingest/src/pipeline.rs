@@ -77,10 +77,6 @@ impl<S: DataStore> IngestPipeline<S> {
         &self.store
     }
 
-    pub fn scraper(&self) -> &HansardScraper {
-        &self.scraper
-    }
-
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
     }

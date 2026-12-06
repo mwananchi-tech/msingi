@@ -31,6 +31,7 @@ pub struct WebScraper {
 }
 
 impl WebScraper {
+    /// A scraper for Kenya Law's bill listing.
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))

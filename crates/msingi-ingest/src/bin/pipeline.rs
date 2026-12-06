@@ -1170,10 +1170,18 @@ impl EnrichCmd {
     /// Link our bills to Kenya Law's listing and add the bills no Hansard we
     /// hold has debated. Needs no LLM.
     async fn run_kenya_law_bills(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        use msingi::kenya_law::KenyaLawScraper;
         use msingi_ingest::kenya_law_bills::sync_kenya_law_bills;
-        match sync_kenya_law_bills(pipeline.scraper(), pipeline.store(), pipeline.is_dry_run())
-            .await
-        {
+        let scraper = match KenyaLawScraper::new() {
+            Ok(scraper) => scraper,
+            Err(error) => {
+                log::error!("kenya law bills: could not build the scraper: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        };
+        match sync_kenya_law_bills(&scraper, pipeline.store(), pipeline.is_dry_run()).await {
             Ok(report) => {
                 log::info!(
                     "kenya law bills: {} listed; linked {:?}; {} added; {} contested, {} duplicate entries, {} unnamed, {} failed",

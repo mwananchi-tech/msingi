@@ -1,7 +1,7 @@
 pub(crate) mod archive;
 pub(crate) mod current;
 pub mod dates;
-pub(crate) mod kenya_law;
+pub mod kenya_law;
 pub(crate) mod parliament;
 pub mod slug;
 pub mod types;

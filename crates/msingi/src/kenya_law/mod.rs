@@ -10,3 +10,5 @@ pub(crate) mod scraper;
 pub(crate) mod types;
 
 pub(crate) const BASE_URL: &str = "https://kenyalaw.org";
+
+pub use scraper::{ScraperError, WebScraper as KenyaLawScraper};
