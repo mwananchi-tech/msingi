@@ -48,6 +48,40 @@ enum Command {
     /// Attach the Hansard PDFs Parliament lists on parliament.go.ke to the
     /// sittings they record. Needs no LLM.
     ParliamentSources(ParliamentSourcesCmd),
+    /// Rebuild speakers, bill mentions and topics from the transcripts
+    /// already stored, without fetching anything. Use after changing
+    /// extraction.
+    Reextract(ReextractCmd),
+}
+
+#[derive(Args)]
+struct ReextractCmd {
+    /// Only sittings from this date (YYYY-MM-DD)
+    #[arg(long)]
+    start_date: Option<NaiveDate>,
+
+    /// Only sittings up to this date (YYYY-MM-DD)
+    #[arg(long)]
+    end_date: Option<NaiveDate>,
+
+    /// Extract and report without writing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl ReextractCmd {
+    async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        match pipeline
+            .reextract_sittings(self.start_date, self.end_date)
+            .await
+        {
+            Ok(stats) => log::info!("Reextract: {stats}"),
+            Err(error) => {
+                log::error!("Reextract failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1567,5 +1601,11 @@ async fn main() {
             cmd.run(&pipeline).await;
         }
         Command::ParliamentSources(cmd) => cmd.run(&scraper, &store).await,
+        Command::Reextract(cmd) => {
+            let pipeline = IngestPipeline::new(scraper, store)
+                .with_dry_run(cmd.dry_run)
+                .with_metrics(NoopSink);
+            cmd.run(&pipeline).await;
+        }
     }
 }

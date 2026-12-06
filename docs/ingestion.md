@@ -48,6 +48,10 @@ Each attached sitting that has no video also gets the one its listing row links,
 
 Anything else is reported, not guessed: unmatched PDFs (with held sittings within three days that Parliament does not date, in case the two sources date a sitting differently), ambiguous days (two held sittings with the same session, such as mzalendo's duplicate documents), session conflicts, unreadable covers, and held days Parliament does not list. The run is audited in `ingestion_runs` under `parliament-go-ke` and is `partial` while any PDF is left unattached, with the details in `error_metadata`.
 
+### Re-extracting stored sittings (`reextract`)
+
+`msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.
+
 `sitting_source_keys()` in `pipeline.rs` decides which source keys a sitting ingest claims: archive only if the range ends before the cutoff, current only if it starts on/after the cutoff or no dates are given, both if the range spans it. The scraper itself (`unified/scraper.rs`) routes listings the same way and merges both sources in parallel for spanning ranges.
 
 Identity is decoupled from URLs because the current site has been redesigned:

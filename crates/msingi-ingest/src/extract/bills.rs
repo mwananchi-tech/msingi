@@ -41,6 +41,20 @@ static RE_BILL_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 
 // Matches reading stage in contribution text.
 // e.g. "be read a Second Time"
+/// A bill number printed after the bill's name in a heading, bracketed or
+/// not, and sometimes left unclosed: "… BILL (NATIONAL ASSEMBLY BILLS NO.28
+/// OF 2025)", "… BILL SENATE BILLS NO.48 OF 2021".
+static RE_TITLE_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)[\s,]*\(?\s*(National\s+Assembly|Senate)\s+Bills?\s+No\.?\s*(\d+)\s+of\s+(\d{4})\s*\)?\s*$",
+    )
+    .expect("invalid title number regex")
+});
+
+/// A year printed after the bill's name: "… BILL, 2026".
+static RE_TITLE_YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(BILL),?\s*(\d{4})\s*$").expect("invalid title year regex"));
+
 static RE_READING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)be read a (First|Second|Third) Time").expect("invalid reading regex")
 });
@@ -92,6 +106,20 @@ fn stage_from_text(text: &str) -> Option<String> {
 /// Stage prefixes that appear before the actual bill name in subsection titles.
 /// Ordered longest-first so more specific patterns are tried before generic ones.
 static STAGE_PREFIXES: &[&str] = &[
+    "REPORT ON CONSIDERATION OF AMENDMENTS TO THE ",
+    "REPORT ON CONSIDERATION OF THE NATIONAL ASSEMBLY AMENDMENTS TO THE ",
+    "REPORT ON CONSIDERATION OF THE SENATE AMENDMENTS TO THE ",
+    "REPORT ON CONSIDERATION OF THE ",
+    "APPROVAL OF SENATE AMENDMENTS TO THE ",
+    "PASSAGE OF SENATE AMENDMENTS TO THE ",
+    "PASSAGE OF NATIONAL ASSEMBLY AMENDMENTS TO THE ",
+    "NATIONAL ASSEMBLY AMENDMENTS TO THE ",
+    "AMENDMENTS TO THE ",
+    "ADOPTION OF PETITION REPORT ON RE-INTRODUCTION OF THE ",
+    "ADOPTION OF PETITION REPORT ON RE-INTRODUCTION OF ",
+    "ADOPTION OF REPORT ON PETITION ON RE-INTRODUCTION OF THE ",
+    "ADOPTION OF REPORT ON PETITION ON RE-INTRODUCTION OF ",
+    "ADOPTION OF REPORT ON RE-INTRODUCTION OF ",
     "APPROVAL OF MEDIATED VERSION OF THE ",
     "CONSIDERATION OF THE REPORT ON THE ",
     "CONSIDERATION OF REPORT ON SENATE AMENDMENTS TO THE ",
@@ -111,6 +139,11 @@ static STAGE_PREFIXES: &[&str] = &[
     "THIRD READING OF THE ",
     "FIRST READING OF THE ",
     "ADJOURNMENT OF DEBATE ON THE ",
+    "ADOPTION OF REPORT ON RE-INTRODUCTION OF THE ",
+    "PETITION ON REINTRODUCTION OF THE ",
+    "PASSAGE OF THE ",
+    "STATUS OF THE ",
+    "STATUS OF ",
 ];
 
 /// Substrings that identify non-bill titles masquerading as bills.
@@ -125,6 +158,37 @@ static EXCLUSION_PATTERNS: &[&str] = &[
 ];
 
 /// Return the canonical bill name if the title describes a bill, or None.
+/// The bill a heading names, with the number and year printed after the
+/// name when there are any.
+fn bill_from_title(title: &str) -> Option<(String, Option<String>, Option<i32>)> {
+    let mut rest = title.trim().to_string();
+    let mut number = None;
+    let mut year = None;
+    if let Some(captures) = RE_TITLE_NUMBER.captures(&rest) {
+        let house = if captures[1].to_lowercase().starts_with("senate") {
+            "Senate"
+        } else {
+            "National Assembly"
+        };
+        number = Some(format!(
+            "{house} Bill No. {} of {}",
+            &captures[2], &captures[3]
+        ));
+        year = captures[3].parse().ok();
+        let end = captures.get(0).map_or(rest.len(), |m| m.start());
+        rest.truncate(end);
+        rest = rest.trim_end().trim_end_matches(',').to_string();
+    }
+    if let Some(captures) = RE_TITLE_YEAR.captures(&rest) {
+        year = year.or_else(|| captures[2].parse().ok());
+        let start = captures.get(2).map_or(rest.len(), |m| m.start());
+        rest.truncate(start);
+        rest = rest.trim_end().trim_end_matches(',').to_string();
+    }
+    let name = bill_name_from_title(&rest)?;
+    Some((name, number, year))
+}
+
 fn bill_name_from_title(title: &str) -> Option<String> {
     let upper = title.trim().to_uppercase();
 
@@ -144,10 +208,17 @@ fn bill_name_from_title(title: &str) -> Option<String> {
     }
 
     // Strip any known stage prefix
-    let stripped = STAGE_PREFIXES
-        .iter()
-        .find_map(|prefix| upper.strip_prefix(prefix))
-        .unwrap_or(&upper);
+    // Prefixes nest ("CONSIDERATION OF NATIONAL ASSEMBLY AMENDMENTS TO THE"),
+    // so strip until none is left.
+    let mut stripped = upper.as_str();
+    while let Some(rest) = STAGE_PREFIXES.iter().find_map(|prefix| {
+        stripped
+            .strip_prefix("THE ")
+            .unwrap_or(stripped)
+            .strip_prefix(prefix)
+    }) {
+        stripped = rest;
+    }
 
     // Strip leading "THE "
     let stripped = stripped.strip_prefix("THE ").unwrap_or(stripped);
@@ -237,7 +308,7 @@ pub fn extract_bills(sitting: &HansardSitting) -> Vec<ExtractedBillMention> {
         for subsection in &section.subsections {
             let title = &subsection.title;
 
-            let Some(bill_name) = bill_name_from_title(title) else {
+            let Some((bill_name, title_number, title_year)) = bill_from_title(title) else {
                 continue;
             };
 
@@ -248,12 +319,15 @@ pub fn extract_bills(sitting: &HansardSitting) -> Vec<ExtractedBillMention> {
                 .collect::<Vec<_>>()
                 .join("\n");
 
-            let bill_number = extract_bill_number(&contrib_text);
-            let year = bill_number.as_ref().and_then(|n| {
-                RE_BILL_NUMBER
-                    .captures(n)
-                    .and_then(|c| c[3].parse::<i32>().ok())
-            });
+            let bill_number = title_number.or_else(|| extract_bill_number(&contrib_text));
+            let year = bill_number
+                .as_ref()
+                .and_then(|n| {
+                    RE_BILL_NUMBER
+                        .captures(n)
+                        .and_then(|c| c[3].parse::<i32>().ok())
+                })
+                .or(title_year);
 
             let sponsor = subsection.contributions.iter().find_map(|c| {
                 if c.content.to_lowercase().contains("i beg to move") {
@@ -282,7 +356,8 @@ pub fn extract_bills(sitting: &HansardSitting) -> Vec<ExtractedBillMention> {
 
         // Check the section_type itself (archive-style flat sections)
         if section.subsections.is_empty()
-            && let Some(bill_name) = bill_name_from_title(&section.section_type)
+            && let Some((bill_name, title_number, title_year)) =
+                bill_from_title(&section.section_type)
         {
             let contrib_text: String = section
                 .contributions
@@ -291,12 +366,15 @@ pub fn extract_bills(sitting: &HansardSitting) -> Vec<ExtractedBillMention> {
                 .collect::<Vec<_>>()
                 .join("\n");
 
-            let bill_number = extract_bill_number(&contrib_text);
-            let year = bill_number.as_ref().and_then(|n| {
-                RE_BILL_NUMBER
-                    .captures(n)
-                    .and_then(|c| c[3].parse::<i32>().ok())
-            });
+            let bill_number = title_number.or_else(|| extract_bill_number(&contrib_text));
+            let year = bill_number
+                .as_ref()
+                .and_then(|n| {
+                    RE_BILL_NUMBER
+                        .captures(n)
+                        .and_then(|c| c[3].parse::<i32>().ok())
+                })
+                .or(title_year);
 
             let sponsor = section.contributions.iter().find_map(|c| {
                 if c.content.contains("I beg to move") {
@@ -412,6 +490,76 @@ mod tests {
         assert_eq!(
             bill_name_from_title("KILLING OF CIVILIANS IN MWINGI NORTH"),
             None
+        );
+    }
+
+    #[test]
+    fn headings_with_a_number_or_year_after_the_name() {
+        let bill = |title: &str| bill_from_title(title);
+        assert_eq!(
+            bill("THE ELECTIONS (AMENDMENT) (NO. 2) BILL (SENATE BILL NO. 29 OF 2024)"),
+            Some((
+                "Elections (Amendment) (No. 2) Bill".into(),
+                Some("Senate Bill No. 29 of 2024".into()),
+                Some(2024)
+            ))
+        );
+        assert_eq!(
+            bill(
+                "THE ENVIRONMENTAL PROFESSIONALS INSTITUTE OF KENYA BILL (NATIONAL ASSEMBLY BILL NO.36 OF 2024)"
+            ),
+            Some((
+                "Environmental Professionals Institute Of Kenya Bill".into(),
+                Some("National Assembly Bill No. 36 of 2024".into()),
+                Some(2024)
+            ))
+        );
+        assert_eq!(
+            bill("PASSAGE OF THE PLANT PROTECTION BILL (NATIONAL ASSEMBLY BILLS NO.28 OF 2025"),
+            Some((
+                "Plant Protection Bill".into(),
+                Some("National Assembly Bill No. 28 of 2025".into()),
+                Some(2025)
+            ))
+        );
+        assert_eq!(
+            bill(
+                "ADOPTION OF REPORT ON RE-INTRODUCTION OF THE ELECTIONS (AMENDMENT) (NO.3) BILL SENATE BILLS NO.48 OF 2021"
+            ),
+            Some((
+                "Elections (Amendment) (No. 3) Bill".into(),
+                Some("Senate Bill No. 48 of 2021".into()),
+                Some(2021)
+            ))
+        );
+        assert_eq!(
+            bill("STATUS OF MACHAKOS COUNTY APPROPRIATION BILL, 2026"),
+            Some((
+                "Machakos County Appropriation Bill".into(),
+                None,
+                Some(2026)
+            ))
+        );
+        // Headings that only mention bills in passing stay out.
+        assert_eq!(
+            bill("STATUS OF CONSIDERATION OF SIX EDUCATION SECTOR BILLS"),
+            None
+        );
+        assert_eq!(bill("BILLS"), None);
+        assert_eq!(
+            bill("REPORT ON CONSIDERATION OF THE NATIONAL ASSEMBLY AMENDMENTS TO THE AGRICULTURAL AND LIVESTOCK EXTENSION SERVICES BILL (SENATE BILLS NO. 12 OF 2022)")
+                .map(|(name, _, _)| name),
+            Some("Agricultural And Livestock Extension Services Bill".into())
+        );
+        assert_eq!(
+            bill("CONSIDERATION OF THE NATIONAL ASSEMBLY AMENDMENTS TO THE BUSINESS LAWS (AMENDMENT) BILL, (SENATE BILLS NO. 51 OF 2024)")
+                .map(|(name, _, _)| name),
+            Some("Business Laws (Amendment) Bill".into())
+        );
+        assert_eq!(
+            bill("ADOPTION OF PETITION REPORT ON RE-INTRODUCTION OF ELECTIONS (AMENDMENT) (NO.3) BILL (SENATE BILLS NO.48 OF 2021)")
+                .map(|(name, _, _)| name),
+            Some("Elections (Amendment) (No. 3) Bill".into())
         );
     }
 

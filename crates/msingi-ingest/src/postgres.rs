@@ -1517,6 +1517,32 @@ impl DataStore for PostgresStore {
         Ok(rows)
     }
 
+    async fn stored_sittings(
+        &self,
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+    ) -> Result<Vec<(String, serde_json::Value)>> {
+        let rows: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
+            r#"
+            SELECT parliament, raw_json
+            FROM sittings
+            WHERE raw_json ? 'sections'
+              AND ($1::date IS NULL OR date >= $1)
+              AND ($2::date IS NULL OR date <= $2)
+            ORDER BY date, id
+            "#,
+        )
+        .persistent(false)
+        .bind(start)
+        .bind(end)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(parliament, raw)| Some((parliament?, raw)))
+            .collect())
+    }
+
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>> {
         let rows: Vec<(Uuid, String, Option<String>, Option<i32>)> = sqlx::query_as(
             r#"

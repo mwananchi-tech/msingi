@@ -520,6 +520,77 @@ impl<S: DataStore> IngestPipeline<S> {
         Ok(ended)
     }
 
+    /// Rebuild the speakers, bill mentions and topics of stored sittings
+    /// from the transcripts already held, without fetching anything. Use it
+    /// after changing extraction. Each sitting goes through the same
+    /// reconciliation as an ingest, so unchanged rows stay as they are and
+    /// changed ones mark their summaries stale.
+    pub async fn reextract_sittings(
+        &self,
+        start: Option<chrono::NaiveDate>,
+        end: Option<chrono::NaiveDate>,
+    ) -> Result<IngestStats> {
+        let run_id = self
+            .store
+            .start_ingestion_run(
+                "mzalendo-current",
+                serde_json::json!({
+                    "operation": "reextract",
+                    "start_date": start,
+                    "end_date": end,
+                    "dry_run": self.dry_run,
+                }),
+            )
+            .await?;
+        let stored = match self.store.stored_sittings(start, end).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.store
+                    .finish_ingestion_run(run_id, &failed_before_discovery(&error.to_string()))
+                    .await?;
+                return Err(error);
+            }
+        };
+        let mut run = RunAccumulator {
+            discovered: stored.len() as u64,
+            ..Default::default()
+        };
+        let mut stats = IngestStats::default();
+        for (parliament, raw) in stored {
+            let url = raw
+                .get("url")
+                .and_then(|url| url.as_str())
+                .unwrap_or("(no url)")
+                .to_string();
+            let sitting: HansardSitting = match serde_json::from_value(raw) {
+                Ok(sitting) => sitting,
+                Err(error) => {
+                    run.record_failure(&url, "parse_stored", &error);
+                    continue;
+                }
+            };
+            match self.ingest_sitting(sitting, &parliament).await {
+                Ok(one) => {
+                    run.succeeded += 1;
+                    stats.add(&one);
+                }
+                Err(error) => run.record_failure(&url, "store", &error),
+            }
+        }
+        stats.failed = run.failed as u32;
+        let incomplete = run.is_incomplete();
+        self.store
+            .finish_ingestion_run(run_id, &run.completion())
+            .await?;
+        if incomplete {
+            return Err(crate::IngestError::Incomplete {
+                operation: "reextract".to_owned(),
+                details: format!("{} sitting(s) failed", run.failed),
+            });
+        }
+        Ok(stats)
+    }
+
     /// Refresh every bill's stage from mzalendo's bill tracker: whether it is
     /// still moving through the House, passed, withdrawn, or signed into law,
     /// with the date and the journey. Hansard only ever shows debate stages,
