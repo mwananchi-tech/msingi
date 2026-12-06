@@ -11,9 +11,11 @@ Guide for coding agents (and humans) working in this repository. It documents th
 ```
 crates/
   msingi/          Core scraper/parser library
-    src/archive/     Old site: info.mzalendo.com (pre-2013-03-28), HTML parsing
-    src/current/     Current site: mzalendo.com — listing scraper + in-process PDF extraction
-    src/unified/     HansardScraper facade: automatic source routing + merged queries
+    src/mzalendo/    Everything read from mzalendo:
+      archive/         Old site: info.mzalendo.com (pre-2013-03-28), HTML parsing
+      current/         Current site: mzalendo.com — listing scraper + in-process PDF extraction
+      unified/         HansardScraper facade: automatic source routing + merged queries
+    src/parliament/  Parliament's own sites: parliament.go.ke listings, DSpace Hansard repositories
     fixtures/        Saved HTML/PDF pages used by offline parser tests
   msingi-cli/      `msingi` binary: sittings/sitting/members/all-members/profile, JSON/CSV/Parquet
   msingi-mcp/      MCP server (stdio: mcp-local, HTTP/SSE: mcp-web)
@@ -72,7 +74,7 @@ MSINGI_TEST_DATABASE_URL=postgres://msingi:msingi@localhost:5432/msingi \
 
 These are the load-bearing decisions. Check them before changing ingest/store code:
 
-1. **Source routing.** Archive (`info.mzalendo.com`) serves sittings before 2013-03-28, current (`mzalendo.com`) on/after; ranges spanning the cutoff query both in parallel and merge. Routing lives in `unified/scraper.rs` (`ListingRoute`) and is duplicated for audit purposes in `pipeline.rs` (`sitting_source_keys`). Keep them consistent.
+1. **Source routing.** Archive (`info.mzalendo.com`) serves sittings before 2013-03-28, current (`mzalendo.com`) on/after; ranges spanning the cutoff query both in parallel and merge. Routing lives in `mzalendo/unified/scraper.rs` (`ListingRoute`) and is duplicated for audit purposes in `pipeline.rs` (`sitting_source_keys`). Keep them consistent.
 2. **Canonical + source-alias identity.** `sittings`/`members` are canonical; per-source identity lives in `sitting_sources`/`member_sources`. A new URL for an existing entity must resolve to the existing canonical row — never create a second one. Identity matching prefers an external key (document id / person slug) over normalized URL. Source namespaces stay separate (archive ≠ current).
 3. **Transactional reconciliation, deactivate-don't-delete.** A sitting refresh deactivates all sitting-scoped derived rows first, then writes the new snapshot, all in one transaction. Missing rows keep `active = false` (never deleted). Readers must filter on `active`.
 4. **AI summaries are never destroyed by ingestion.** Changed summary input sets `*_stale_at`; enrichment replaces the text, records the model and input hash, clears the stale flag. Inactive rows keep their summaries for audit.
@@ -99,4 +101,4 @@ Ingestion and enrichment flows are documented in depth in [docs/ingestion.md](do
 
 ## Working with the live site
 
-mzalendo.com is a third-party source: default ingest concurrency is 4 and tests use fixtures, not the network. When a page format breaks the parsers, the fix loop is: save the page as a fixture → reproduce against the fixture → patch the parser → add/extend the fixture test. Scrapers live in `crates/msingi/src/{current,archive,unified}`; PDF extraction in `src/current/pdf.rs` rejects pages requiring OCR rather than guessing.
+mzalendo.com is a third-party source: default ingest concurrency is 4 and tests use fixtures, not the network. When a page format breaks the parsers, the fix loop is: save the page as a fixture → reproduce against the fixture → patch the parser → add/extend the fixture test. Scrapers live in `crates/msingi/src/mzalendo/{current,archive,unified}` and `crates/msingi/src/parliament`; PDF extraction in `src/mzalendo/current/pdf.rs` rejects pages requiring OCR rather than guessing.
