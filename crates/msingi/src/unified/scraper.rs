@@ -10,8 +10,8 @@ use crate::{
 };
 
 use super::types::{
-    Bill, BillTrackerEntry, BillTrackerPage, DataSource, HansardListing, HansardSitting, Member,
-    MemberProfile, ParliamentaryActivity, SittingListOptions,
+    Bill, BillTrackerEntry, BillTrackerPage, DataSource, HansardListing, HansardPdfCover,
+    HansardSitting, Member, MemberProfile, ParliamentaryActivity, SittingListOptions,
 };
 
 fn current_cutoff() -> NaiveDate {
@@ -178,6 +178,12 @@ impl HansardScraper {
             .parliament
             .fetch_hansard_listings(house, parliament)
             .await?)
+    }
+
+    /// Read the house, date and start time printed on a Hansard PDF's first
+    /// page. The PDF must be on Parliament's or mzalendo's hosts.
+    pub async fn read_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
+        Ok(self.current.fetch_pdf_cover(pdf_url).await?)
     }
 
     /// Fetch the full transcript of a sitting by URL or slug.

@@ -30,7 +30,8 @@ pub struct SittingListOptions {
 
 pub use crate::current::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
-    BillTrackerPage, Member, MemberProfile, ParliamentaryActivity, StandingEnd, VoteRecord,
+    BillTrackerPage, HansardPdfCover, Member, MemberProfile, ParliamentaryActivity, StandingEnd,
+    VoteRecord,
 };
 pub use crate::types::House;
 
