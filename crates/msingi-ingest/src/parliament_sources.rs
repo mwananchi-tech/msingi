@@ -10,10 +10,13 @@
 //! reported, not attached.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveTime, Timelike};
+use msingi::dates::month_number;
 use msingi::{HansardScraper, House, ParliamentHansardListing, SkippedHansardRow};
+use regex::Regex;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -38,6 +41,7 @@ pub struct HeldSitting {
     /// when the source gave no session.
     pub session_type: Option<String>,
     pub pdf_url: Option<String>,
+    pub youtube_url: Option<String>,
 }
 
 /// What the session of a listed PDF is known from.
@@ -219,6 +223,130 @@ pub fn nearby_unlisted_dates(
     dates
 }
 
+/// The video a YouTube link points to, in any of the forms Parliament's
+/// listing uses: `youtu.be/ID`, `youtube.com/watch?v=ID` (with other
+/// parameters in any order), `/live/ID` and `/embed/ID`.
+pub fn youtube_video_id(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_start_matches("www.")
+        .trim_start_matches("m.");
+    let candidate = match host {
+        "youtu.be" => parsed.path_segments()?.next()?.to_owned(),
+        "youtube.com" => {
+            let mut segments = parsed.path_segments()?;
+            match segments.next()? {
+                "watch" => parsed
+                    .query_pairs()
+                    .find(|(key, _)| key == "v")
+                    .map(|(_, value)| value.into_owned())?,
+                "live" | "embed" | "shorts" => segments.next()?.to_owned(),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let valid = candidate.len() == 11
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    valid.then_some(candidate)
+}
+
+/// A YouTube link in the form `sittings.youtube_url` stores.
+pub fn canonical_youtube_url(url: &str) -> Option<String> {
+    youtube_video_id(url).map(|id| format!("https://www.youtube.com/watch?v={id}"))
+}
+
+/// What a video's title says about the sitting it records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoTitle {
+    /// The title names this sitting's House and date.
+    Names,
+    /// The title names another House or date.
+    NamesAnother,
+    /// The title names no sitting the matcher can read.
+    Unclear,
+}
+
+/// Check a video title against a sitting: which House it names, and the
+/// first date in it, in either order ("NOVEMBER 05, 2026", "3rd NOVEMBER
+/// 2026", "Wednesday 18th February 2026"). Weekdays and sessions are left
+/// out: the channel's titles drop them as often as not.
+pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoTitle {
+    static MONTH_DAY_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(January|February|March|April|May|June|July|August|September|October|November|December)[\s,.]+(\d{1,2})(?:st|nd|rd|th)?[\s,.]+(\d{4})(?:\D|$)",
+        )
+        .expect("invalid month-day-year regex")
+    });
+    static DAY_MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?[\s,.]+(January|February|March|April|May|June|July|August|September|October|November|December)[\s,.]+(\d{4})(?:\D|$)",
+        )
+        .expect("invalid day-month-year regex")
+    });
+    let upper = title.to_uppercase();
+    let named_house = if upper.contains("NATIONAL ASSEMBLY") {
+        House::NationalAssembly
+    } else if upper.contains("SENATE") {
+        House::Senate
+    } else {
+        return VideoTitle::Unclear;
+    };
+    let month_day = MONTH_DAY_YEAR.captures(title).and_then(|c| {
+        let at = c.get(0)?.start();
+        let date =
+            NaiveDate::from_ymd_opt(c[3].parse().ok()?, month_number(&c[1])?, c[2].parse().ok()?)?;
+        Some((at, date))
+    });
+    let day_month = DAY_MONTH_YEAR.captures(title).and_then(|c| {
+        let at = c.get(0)?.start();
+        let date =
+            NaiveDate::from_ymd_opt(c[3].parse().ok()?, month_number(&c[2])?, c[1].parse().ok()?)?;
+        Some((at, date))
+    });
+    let Some((_, named_date)) = [month_day, day_month].into_iter().flatten().min() else {
+        return VideoTitle::Unclear;
+    };
+    if named_house == house && named_date == date {
+        VideoTitle::Names
+    } else {
+        VideoTitle::NamesAnother
+    }
+}
+
+/// A video's title from YouTube's oEmbed endpoint, which answers without
+/// the bot checks that stop the channel scrape. `None` when unavailable.
+async fn videos_title(watch_url: &str) -> Option<String> {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("msingi/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("valid oEmbed client")
+    });
+    #[derive(serde::Deserialize)]
+    struct OEmbed {
+        title: String,
+    }
+    tokio::time::sleep(OEMBED_INTERVAL).await;
+    let endpoint = url::Url::parse_with_params(
+        "https://www.youtube.com/oembed",
+        &[("format", "json"), ("url", watch_url)],
+    )
+    .ok()?;
+    let response = CLIENT
+        .get(endpoint)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    response.json::<OEmbed>().await.ok().map(|o| o.title)
+}
+
 /// Whether two URLs name the same PDF, ignoring scheme, `www.` and case.
 fn same_document(a: &str, b: &str) -> bool {
     fn key(url: &str) -> Option<(String, String)> {
@@ -232,6 +360,9 @@ fn same_document(a: &str, b: &str) -> bool {
 /// Pause between PDF cover downloads, so they reach Parliament's site at
 /// most once a second.
 const COVER_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Pause before each oEmbed title lookup.
+const OEMBED_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One listed PDF in a [`ParliamentSourcesReport`].
 #[derive(Debug, Clone, Serialize)]
@@ -289,6 +420,17 @@ pub struct ParliamentSourcesReport {
     pub skipped_rows: Vec<SkippedHansardRow>,
     /// Days with a held sitting that Parliament's listing does not date.
     pub only_held_days: Vec<(House, NaiveDate)>,
+    /// Sittings given the video Parliament's listing links, having none.
+    pub videos_set: u64,
+    /// Sittings whose video already was the one the listing links.
+    pub videos_already: u64,
+    /// Sittings whose video differs from the one the listing links. The
+    /// held video is kept: its transcript and timestamps belong to it.
+    pub videos_differ: Vec<ReportRow>,
+    /// Listed videos left unset because their YouTube title names another
+    /// sitting, or could not be read. The listing links the wrong day's
+    /// video now and then.
+    pub videos_unconfirmed: Vec<ReportRow>,
 }
 
 impl ParliamentSourcesReport {
@@ -327,6 +469,8 @@ impl ParliamentSourcesReport {
                     "session_conflicts": self.session_conflicts,
                     "cover_errors": self.cover_errors,
                     "cover_dates_differ": self.cover_dates_differ,
+                    "videos_differ": self.videos_differ,
+                    "videos_unconfirmed": self.videos_unconfirmed,
                 })
             } else {
                 serde_json::json!({})
@@ -355,6 +499,11 @@ pub async fn attach_parliament_pdfs(
             .push(sitting);
     }
 
+    let mut videos: HashMap<Uuid, Option<String>> =
+        held.iter().map(|s| (s.id, s.youtube_url.clone())).collect();
+    let sitting_days: HashMap<Uuid, (House, NaiveDate)> =
+        held.iter().map(|s| (s.id, (s.house, s.date))).collect();
+
     let mut report = ParliamentSourcesReport {
         parliament: parliament.to_owned(),
         dry_run,
@@ -378,12 +527,22 @@ pub async fn attach_parliament_pdfs(
     let mut covers_read = 0u32;
     for listing in &listings {
         let identity = SittingSourceIdentity::parliament_pdf(&listing.pdf_url);
-        if identity
+        if let Some(&sitting_id) = identity
             .external_key
             .as_ref()
-            .is_some_and(|key| attached_before.contains_key(key))
+            .and_then(|key| attached_before.get(key))
         {
             report.already_attached += 1;
+            record_video(
+                store,
+                &sitting_days,
+                &mut videos,
+                &mut report,
+                sitting_id,
+                listing,
+                dry_run,
+            )
+            .await?;
             continue;
         }
 
@@ -456,6 +615,16 @@ pub async fn attach_parliament_pdfs(
                     attached_before.insert(key, sitting_id);
                 }
                 *report.attached.entry(basis.as_str()).or_default() += 1;
+                record_video(
+                    store,
+                    &sitting_days,
+                    &mut videos,
+                    &mut report,
+                    sitting_id,
+                    listing,
+                    dry_run,
+                )
+                .await?;
             }
             MatchOutcome::Unmatched => {
                 let mut row = ReportRow::new(listing);
@@ -491,6 +660,64 @@ pub async fn attach_parliament_pdfs(
     Ok(report)
 }
 
+/// Give a matched sitting the video Parliament's listing links, unless it
+/// already has one. A different held video is reported, not replaced.
+async fn record_video(
+    store: &PostgresStore,
+    sitting_days: &HashMap<Uuid, (House, NaiveDate)>,
+    videos: &mut HashMap<Uuid, Option<String>>,
+    report: &mut ParliamentSourcesReport,
+    sitting_id: Uuid,
+    listing: &ParliamentHansardListing,
+    dry_run: bool,
+) -> Result<()> {
+    let Some(listed) = listing
+        .youtube_url
+        .as_deref()
+        .and_then(canonical_youtube_url)
+    else {
+        return Ok(());
+    };
+    let Some((house, date)) = sitting_days.get(&sitting_id).copied() else {
+        return Ok(());
+    };
+    let Some(held) = videos.get_mut(&sitting_id) else {
+        return Ok(());
+    };
+    match held {
+        None => {
+            let title = videos_title(&listed).await;
+            match title
+                .as_deref()
+                .map(|t| title_names_sitting(t, house, date))
+            {
+                Some(VideoTitle::Names) => {
+                    if !dry_run {
+                        store.set_sitting_youtube_url(sitting_id, &listed).await?;
+                    }
+                    *held = Some(listed);
+                    report.videos_set += 1;
+                }
+                Some(VideoTitle::NamesAnother) | Some(VideoTitle::Unclear) | None => {
+                    report
+                        .videos_unconfirmed
+                        .push(ReportRow::new(listing).with_detail(format!(
+                            "{listed}: {}",
+                            title.as_deref().unwrap_or("title unavailable")
+                        )));
+                }
+            }
+        }
+        Some(held) if youtube_video_id(held) == youtube_video_id(&listed) => {
+            report.videos_already += 1;
+        }
+        Some(held) => report
+            .videos_differ
+            .push(ReportRow::new(listing).with_detail(format!("held: {held}; listed: {listed}"))),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +731,7 @@ mod tests {
             date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
             session_type: session.map(str::to_owned),
             pdf_url: None,
+            youtube_url: None,
         }
     }
 
@@ -633,6 +861,96 @@ mod tests {
     #[test]
     fn a_day_with_no_sitting_is_unmatched() {
         assert_eq!(match_listing(PDF, None, &[]), MatchOutcome::Unmatched);
+    }
+
+    #[test]
+    fn youtube_links_in_every_listed_form_name_the_video() {
+        for url in [
+            "https://youtu.be/SsFSBx8Duu0",
+            "https://www.youtube.com/watch?v=SsFSBx8Duu0",
+            "https://www.youtube.com/watch?reload=9&v=SsFSBx8Duu0",
+            "https://m.youtube.com/watch?v=SsFSBx8Duu0&t=120s",
+            "https://www.youtube.com/live/SsFSBx8Duu0?si=abc",
+            "http://youtube.com/embed/SsFSBx8Duu0",
+        ] {
+            assert_eq!(
+                canonical_youtube_url(url).as_deref(),
+                Some("https://www.youtube.com/watch?v=SsFSBx8Duu0"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://www.youtube.com/@ParliamentofKenyaChannel",
+            "https://www.youtube.com/watch?v=short",
+            "https://example.com/watch?v=SsFSBx8Duu0",
+            "not a url",
+        ] {
+            assert_eq!(canonical_youtube_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_video_title_confirms_or_contradicts_the_sitting() {
+        let date = |d| NaiveDate::from_ymd_opt(2026, 2, d).unwrap();
+        let title = "THE NATIONAL ASSEMBLY PROCEEDING WEDNESDAY,  FEBRUARY 25, 2026 MORNING";
+        assert_eq!(
+            title_names_sitting(title, House::NationalAssembly, date(25)),
+            VideoTitle::Names
+        );
+        // The listing's row for 24 February links this video.
+        assert_eq!(
+            title_names_sitting(title, House::NationalAssembly, date(24)),
+            VideoTitle::NamesAnother
+        );
+        assert_eq!(
+            title_names_sitting(title, House::Senate, date(25)),
+            VideoTitle::NamesAnother
+        );
+        assert_eq!(
+            title_names_sitting("Speaker's retreat, Naivasha", House::Senate, date(25)),
+            VideoTitle::Unclear
+        );
+        // Titles without a weekday or session, month first or day first,
+        // with the channel's loose punctuation.
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        for (title, house, date) in [
+            (
+                "THE NATIONAL ASSEMBLY  PROCEEDINGS THURSDAY, NOVEMBER 05, 2026",
+                House::NationalAssembly,
+                day(2026, 11, 5),
+            ),
+            (
+                "THE NATIONAL ASSEMBLY PROCEEDINGS, 3rd NOVEMBER 2026",
+                House::NationalAssembly,
+                day(2026, 11, 3),
+            ),
+            (
+                "THE NATIONAL ASSEMBLY PROCEEDING TUESDAY, NOVEMBER 18TH ,2025 | AFTERNOON SESSION",
+                House::NationalAssembly,
+                day(2025, 11, 18),
+            ),
+            (
+                "THE NATIONAL ASSEMBLY PROCEEDINGS TUESDAY 9TH, JUNE 2026 AFTERNOON",
+                House::NationalAssembly,
+                day(2026, 6, 9),
+            ),
+            (
+                "THE NATIONAL ASSEMBLY PROCEEDING WEDNESDAY,  APRIL 15TH, 2026AFTERNOON",
+                House::NationalAssembly,
+                day(2026, 4, 15),
+            ),
+            (
+                "The Senate Plenary || Wednesday 19th November 2025 || Morning Session",
+                House::Senate,
+                day(2025, 11, 19),
+            ),
+        ] {
+            assert_eq!(
+                title_names_sitting(title, house, date),
+                VideoTitle::Names,
+                "{title}"
+            );
+        }
     }
 
     #[test]

@@ -66,8 +66,15 @@ const SPEAKER_NAME_CHECK_MIGRATION: &str =
 #[cfg(test)]
 const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parliament_source.sql");
 
-/// id, house, date, session_type, pdf_url
-type HeldSittingRow = (Uuid, String, NaiveDate, Option<String>, Option<String>);
+/// id, house, date, session_type, pdf_url, youtube_url
+type HeldSittingRow = (
+    Uuid,
+    String,
+    NaiveDate,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// The lowest name score at which a speaker is linked by name.
 const NAME_MATCH_MIN_SCORE: f64 = 0.45;
@@ -245,7 +252,7 @@ impl PostgresStore {
             r#"
             SELECT id, house, date,
                    COALESCE(NULLIF(raw_json->>'session_type', ''), session_type),
-                   pdf_url
+                   pdf_url, youtube_url
             FROM sittings
             WHERE parliament = $1
             ORDER BY date, id
@@ -257,7 +264,7 @@ impl PostgresStore {
         .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, house, date, session_type, pdf_url)| {
+            .filter_map(|(id, house, date, session_type, pdf_url, youtube_url)| {
                 let house = match house.as_str() {
                     "National Assembly" => House::NationalAssembly,
                     "Senate" => House::Senate,
@@ -269,9 +276,28 @@ impl PostgresStore {
                     date,
                     session_type: known_session(session_type.as_deref()),
                     pdf_url,
+                    youtube_url,
                 })
             })
             .collect())
+    }
+
+    /// Give a sitting the video Parliament's listing links, if it has none.
+    /// Returns whether it was set.
+    pub async fn set_sitting_youtube_url(
+        &self,
+        sitting_id: Uuid,
+        youtube_url: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE sittings SET youtube_url = $2 WHERE id = $1 AND youtube_url IS NULL",
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .bind(youtube_url)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// The sittings each Parliament PDF already attached to, by external key.
