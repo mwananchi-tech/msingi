@@ -24,7 +24,7 @@ tokio = { version = "1.49.0", features = ["macros", "rt", "time"] }
 # Generates TypeScript bindings for the raw_json contract that Bunge Hub
 # consumes. Structs are the source of truth; `cargo test` regenerates
 # bindings/, `make sync-types` propagates them to the web app.
-ts-rs = { version = "10", features = ["chrono-impl"] }
+ts-rs = { version = "12", features = ["chrono-impl"] }
 
 # Fails the build on unused dependencies (Rust 1.100+ cargo lint).
 [lints.cargo]
