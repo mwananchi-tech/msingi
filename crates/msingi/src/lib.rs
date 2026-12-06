@@ -1,9 +1,11 @@
 pub mod dates;
+pub mod kenya_law;
 pub mod mzalendo;
 pub(crate) mod parliament;
 pub mod slug;
 pub mod types;
 
+pub use kenya_law::types::KenyaLawBill;
 pub use mzalendo::unified::scraper::{HansardScraper, ScraperError};
 pub use mzalendo::unified::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
