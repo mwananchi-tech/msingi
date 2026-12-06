@@ -1,0 +1,202 @@
+{
+  "id" : null,
+  "scope" : null,
+  "query" : null,
+  "appliedFilters" : null,
+  "sort" : {
+    "by" : "dc.date.issued",
+    "order" : "ASC"
+  },
+  "configuration" : null,
+  "type" : "discover",
+  "_links" : {
+    "self" : {
+      "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM"
+    }
+  },
+  "_embedded" : {
+    "searchResult" : {
+      "_embedded" : {
+        "objects" : [ ]
+      },
+      "page" : {
+        "number" : 9999,
+        "size" : 10,
+        "totalPages" : 133,
+        "totalElements" : 1330
+      },
+      "_links" : {
+        "prev" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&sort=dc.date.issued,ASC&page=9998&size=10"
+        },
+        "self" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&sort=dc.date.issued,ASC&page=9999&size=10"
+        },
+        "first" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&sort=dc.date.issued,ASC&page=0&size=10"
+        }
+      }
+    },
+    "facets" : [ {
+      "name" : "author",
+      "facetType" : "text",
+      "facetLimit" : 5,
+      "minValue" : "Hansard Editor",
+      "maxValue" : "Hansard Editor",
+      "page" : {
+        "number" : 0,
+        "size" : 5
+      },
+      "_links" : {
+        "self" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/facets/author?dsoType=ITEM&size=5"
+        }
+      },
+      "_embedded" : {
+        "values" : [ {
+          "label" : "Hansard Editor",
+          "count" : 1330,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.author=Hansard%20Editor,equals"
+            }
+          }
+        } ]
+      }
+    }, {
+      "name" : "subject",
+      "facetType" : "hierarchical",
+      "facetLimit" : 5,
+      "page" : {
+        "number" : 0,
+        "size" : 5
+      },
+      "_links" : {
+        "self" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/facets/subject?dsoType=ITEM&size=5"
+        }
+      },
+      "_embedded" : {
+        "values" : [ {
+          "label" : "House Sittings 2023-2027",
+          "count" : 462,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.subject=House%20Sittings%202023-2027,equals"
+            }
+          }
+        }, {
+          "label" : "House Sittings 2018-2022",
+          "count" : 430,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.subject=House%20Sittings%202018-2022,equals"
+            }
+          }
+        }, {
+          "label" : "House Sittings 2013-2017",
+          "count" : 423,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.subject=House%20Sittings%202013-2017,equals"
+            }
+          }
+        }, {
+          "label" : "House Joint Special Sitting",
+          "count" : 15,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.subject=House%20Joint%20Special%20Sitting,equals"
+            }
+          }
+        } ]
+      }
+    }, {
+      "name" : "dateIssued",
+      "facetType" : "date",
+      "facetLimit" : 5,
+      "minValue" : "2013-03-28",
+      "maxValue" : "24/10/0208",
+      "page" : {
+        "number" : 0,
+        "size" : 5
+      },
+      "_links" : {
+        "self" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/facets/dateIssued?dsoType=ITEM&size=5"
+        }
+      },
+      "_embedded" : {
+        "values" : [ {
+          "label" : "2013 - 2019",
+          "count" : 618,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.dateIssued=%5B2013%20TO%202019%5D,equals"
+            }
+          }
+        }, {
+          "label" : "2020 - 2026",
+          "count" : 711,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.dateIssued=%5B2020%20TO%202026%5D,equals"
+            }
+          }
+        } ]
+      }
+    }, {
+      "name" : "has_content_in_original_bundle",
+      "facetType" : "standard",
+      "facetLimit" : 2,
+      "page" : {
+        "number" : 0,
+        "size" : 2
+      },
+      "_links" : {
+        "self" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/facets/has_content_in_original_bundle?dsoType=ITEM&size=2"
+        }
+      },
+      "_embedded" : {
+        "values" : [ {
+          "label" : "true",
+          "count" : 1330,
+          "authorityKey" : null,
+          "type" : "discover",
+          "_links" : {
+            "search" : {
+              "href" : "https://hansardsn.parliament.go.ke/server/api/discover/search/objects?dsoType=ITEM&f.has_content_in_original_bundle=true,equals"
+            }
+          }
+        } ]
+      }
+    }, {
+      "name" : "entityType",
+      "facetType" : "text",
+      "facetLimit" : 5,
+      "_links" : {
+        "self" : {
+          "href" : "https://hansardsn.parliament.go.ke/server/api/discover/facets/entityType?dsoType=ITEM"
+        }
+      },
+      "_embedded" : {
+        "values" : [ ]
+      }
+    } ]
+  }
+}

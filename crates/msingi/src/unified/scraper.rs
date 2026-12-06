@@ -180,6 +180,17 @@ impl HansardScraper {
             .await?)
     }
 
+    /// List every report in a House's Hansard repository on Parliament's
+    /// DSpace sites, oldest first: the National Assembly's since 1995, the
+    /// Senate's since 2013. Each comes with its parliament, from the
+    /// repository's collection or the sitting date.
+    pub async fn list_repository_hansards(
+        &self,
+        house: House,
+    ) -> Result<ParliamentHansardCrawl, ScraperError> {
+        Ok(self.parliament.fetch_repository_hansards(house).await?)
+    }
+
     /// Fetch the full transcript of a sitting by URL or slug.
     /// The data source is detected automatically from the URL shape.
     pub async fn get_sitting(&self, url_or_slug: &str) -> Result<HansardSitting, ScraperError> {
