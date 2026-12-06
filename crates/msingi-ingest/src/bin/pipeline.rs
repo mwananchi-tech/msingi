@@ -237,9 +237,13 @@ struct IngestCmd {
 }
 
 impl IngestCmd {
+    /// Runs each step even when an earlier one fails, so one sitting that
+    /// times out does not leave the members unimported. Exits non-zero at
+    /// the end if any step failed.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        let mut failed = false;
         if !self.skip_sittings {
-            let stats = match (self.start_date, self.end_date) {
+            let result = match (self.start_date, self.end_date) {
                 (None, None) => {
                     log::info!(
                         "Ingesting all current sittings (concurrency={})",
@@ -262,36 +266,40 @@ impl IngestCmd {
                         .ingest_sittings_in_range(start, end, &self.parliament, self.concurrency)
                         .await
                 }
+            };
+            match result {
+                Ok(stats) => log::info!("Sittings: {stats}"),
+                Err(e) => {
+                    log::error!("Pipeline error: {e}");
+                    failed = true;
+                }
             }
-            .unwrap_or_else(|e| {
-                log::error!("Pipeline error: {e}");
-                process::exit(1);
-            });
-            log::info!("Sittings: {stats}");
         } else {
             log::info!("Sittings ingest skipped");
         }
 
         if !self.skip_members {
-            let linked = pipeline
-                .ingest_members(&self.parliament)
-                .await
-                .unwrap_or_else(|e| {
+            match pipeline.ingest_members(&self.parliament).await {
+                Ok(linked) => log::info!("Members: {linked} speaker-member links created"),
+                Err(e) => {
                     log::error!("Member import error: {e}");
-                    process::exit(1);
-                });
-            log::info!("Members: {linked} speaker-member links created");
+                    failed = true;
+                }
+            }
         }
 
         if self.import_profiles {
-            let updated = pipeline
-                .ingest_member_profiles(self.concurrency)
-                .await
-                .unwrap_or_else(|e| {
+            match pipeline.ingest_member_profiles(self.concurrency).await {
+                Ok(updated) => log::info!("Member profiles: {updated} updated"),
+                Err(e) => {
                     log::error!("Member profile import error: {e}");
-                    process::exit(1);
-                });
-            log::info!("Member profiles: {updated} updated");
+                    failed = true;
+                }
+            }
+        }
+
+        if failed {
+            process::exit(1);
         }
     }
 }
