@@ -45,6 +45,53 @@ static MARKED_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid marked heading regex")
 });
 
+// Before 2013 the National Assembly printed members as "Mr. Ogeka",
+// "Dr. Khalwale" or "Prof. Mzee", and ministers by office with the name in
+// brackets: "**The Assistant Minister for Energy** (Mr. Marita):". A
+// question opens "**Mr. Cheserek** asked the Minister ...:-".
+const OLD_TITLE: &str = r"(?:Mr|Mrs|Ms|Dr|Prof|Capt|Maj|Gen|Col|Lt|Eng|Rev|Amb)\.";
+static MARKED_OLD_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\*\*(?P<speaker>{OLD_TITLE}\s[^*:\n]{{1,80}}?)(?::\*\*|\*\*\s*:)"
+    ))
+    .expect("valid old-style marked speaker regex")
+});
+static MARKED_OLD_ASKED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\*\*(?P<speaker>{OLD_TITLE}\s[^*:\n]{{1,80}})\*\*\s+asked\b"
+    ))
+    .expect("valid old-style question regex")
+});
+// An office split over two bold runs, on one line or two:
+// "**The Deputy Prime Minister and Minister for**\n**Finance** (Dr. Oburu):".
+static MARKED_SPLIT_OFFICE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\*\*(?P<first>The [^*\n]{{3,150}})\*\*[ \t]*\n?[ \t]*\*\*(?P<second>[^*\n]{{1,120}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.)\s[^():\n]{{1,80}}\)):"
+    ))
+    .expect("valid split office regex")
+});
+static MARKED_OFFICE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\*\*(?P<office>The [^*:\n]{{3,200}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.)\s[^():\n]{{1,80}}\)):"
+    ))
+    .expect("valid office regex")
+});
+// The same labels once on a line of their own. A member's name is a few
+// capitalised words, so "Mr. Speaker, Sir, as amended, the Motion reads:"
+// is speech, not a label.
+static OLD_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^(?P<speaker>{OLD_TITLE}\s+(?:(?:[A-Z][\w'’.-]*|ole|arap|wa)\s*){{1,6}})\s*:\s*(?P<content>.*)$"
+    ))
+    .expect("valid old-style speaker regex")
+});
+static OFFICE_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^(?P<speaker>The [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.)\s[^():]{{1,80}}\))\s*:\s*(?P<content>.*)$"
+    ))
+    .expect("valid office speaker regex")
+});
+
 // pdf-inspector renders ordinal suffixes as HTML tags: "12<sup>th</sup>
 // November 2026". Strip them before any other normalisation so date,
 // heading, and speaker regexes see plain text ("12th November 2026").
@@ -297,8 +344,23 @@ fn normalize(text: &str) -> String {
 
 fn prepare_markdown(markdown: &str) -> String {
     let without_superscript_tags = SUPERSCRIPT_TAG_RE.replace_all(markdown, "");
+    let with_split_offices = MARKED_SPLIT_OFFICE_RE
+        .replace_all(
+            &without_superscript_tags,
+            "\n${first} ${second}${suffix}:\n",
+        )
+        .into_owned();
+    let with_offices = MARKED_OFFICE_RE
+        .replace_all(&with_split_offices, "\n${office}${suffix}:\n")
+        .into_owned();
+    let with_old_questions = MARKED_OLD_ASKED_RE
+        .replace_all(&with_offices, "\n${speaker}:\nasked")
+        .into_owned();
+    let with_old_speakers = MARKED_OLD_SPEAKER_RE
+        .replace_all(&with_old_questions, "\n${speaker}:\n")
+        .into_owned();
     let with_malformed_speakers = MALFORMED_MARKED_SPEAKER_RE
-        .replace_all(&without_superscript_tags, "\n${speaker}:\n")
+        .replace_all(&with_old_speakers, "\n${speaker}:\n")
         .into_owned();
     let with_inner_colons = MARKED_SPEAKER_INNER_COLON_RE
         .replace_all(&with_malformed_speakers, "\n${speaker}:\n")
@@ -365,7 +427,10 @@ fn is_major_heading(text: &str) -> bool {
 }
 
 fn split_speaker(text: &str) -> Option<(&str, &str)> {
-    let captures = SPEAKER_RE.captures(text)?;
+    let captures = SPEAKER_RE
+        .captures(text)
+        .or_else(|| OLD_SPEAKER_RE.captures(text))
+        .or_else(|| OFFICE_SPEAKER_RE.captures(text))?;
     Some((
         captures.name("speaker")?.as_str().trim(),
         captures.name("content")?.as_str().trim(),
@@ -679,6 +744,125 @@ Petition.
         assert_eq!(sitting.house, House::Senate);
         assert_eq!(sitting.date.to_string(), "2026-07-15");
         assert_eq!(sitting.day_of_week, "Wednesday");
+    }
+
+    fn contributions(sitting: &HansardSitting) -> Vec<&Contribution> {
+        sitting
+            .sections
+            .iter()
+            .flat_map(|section| {
+                section.contributions.iter().chain(
+                    section
+                        .subsections
+                        .iter()
+                        .flat_map(|subsection| subsection.contributions.iter()),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parses_speakers_in_a_1995_national_assembly_hansard() {
+        // From hansardna.parliament.go.ke: "Hansard Report - Wednesday, 26
+        // April , 1995(A)". Members are "Mr. Ogeka", ministers are named by
+        // office, and questions open "Mr. Cheserek asked the Minister".
+        let bytes = std::fs::read("fixtures/current/hansard_pdf_national_assembly_1995.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let sitting = parse_sitting(&text, "https://hansardna.parliament.go.ke/x").unwrap();
+        assert_eq!(sitting.date.to_string(), "1995-04-26");
+        assert_eq!(sitting.session_type, "Morning Sitting");
+
+        let contributions = contributions(&sitting);
+        let named = contributions
+            .iter()
+            .filter(|c| !c.speaker_name.is_empty())
+            .count();
+        assert!(named >= 130, "only {named} named contributions");
+        let spoke = |speaker: &str, opening: &str| {
+            contributions
+                .iter()
+                .any(|c| c.speaker_name == speaker && c.content.starts_with(opening))
+        };
+        assert!(spoke("Mr. Cheserek", "asked the Minister of State"));
+        assert!(spoke("Mr. Speaker", "Mr. Ndilinge is not here?"));
+        assert!(spoke(
+            "The Assistant Minister for Energy (Mr. Marita)",
+            "Mr. Speaker, sir, I beg to reply."
+        ));
+        assert!(spoke("Mr. Ogeka", "Mr. Speaker, Sir, without defeating"));
+        assert!(
+            contributions
+                .iter()
+                .all(|c| !c.speaker_name.contains(", Sir"))
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_speakers_in_a_2009_national_assembly_hansard() {
+        // "Hansard Report - Thursday, 26 November, 2009": offices split over
+        // two bold runs, and "The Temporary Deputy Chairman (Prof. Kaloki)".
+        let bytes = std::fs::read("fixtures/current/hansard_pdf_national_assembly_2009.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let sitting = parse_sitting(&text, "https://hansardna.parliament.go.ke/x").unwrap();
+        assert_eq!(sitting.date.to_string(), "2009-11-26");
+
+        let contributions = contributions(&sitting);
+        let named = contributions
+            .iter()
+            .filter(|c| !c.speaker_name.is_empty())
+            .count();
+        assert!(named >= 340, "only {named} named contributions");
+        let speakers: std::collections::HashSet<&str> = contributions
+            .iter()
+            .map(|c| c.speaker_name.as_str())
+            .collect();
+        for speaker in [
+            "Mr. Olago",
+            "Dr. Khalwale",
+            "The Temporary Deputy Chairman (Prof. Kaloki)",
+            "The Deputy Prime Minister and Minister for Finance (Mr. Kenyatta)",
+            "The Assistant Minister, Ministry of State for Provincial Administration and Internal Security (Mr. Ojode)",
+            "Mr. Warugongo",
+        ] {
+            assert!(speakers.contains(speaker), "missing {speaker}");
+        }
+    }
+
+    #[test]
+    fn older_speaker_labels_are_told_apart_from_speech() {
+        assert_eq!(
+            split_speaker("Mr. Ogeka: Thank you, Mr. Speaker."),
+            Some(("Mr. Ogeka", "Thank you, Mr. Speaker."))
+        );
+        assert_eq!(
+            split_speaker("Mr. ole Ntimama: On a point of order."),
+            Some(("Mr. ole Ntimama", "On a point of order."))
+        );
+        assert_eq!(
+            split_speaker("The Assistant Minister for Energy (Mr. Marita): I beg to reply."),
+            Some((
+                "The Assistant Minister for Energy (Mr. Marita)",
+                "I beg to reply."
+            ))
+        );
+        assert_eq!(
+            split_speaker("The Temporary Deputy Speaker (Hon. Cheboi): Order, Members!"),
+            Some((
+                "The Temporary Deputy Speaker (Hon. Cheboi)",
+                "Order, Members!"
+            ))
+        );
+        // Speech that happens to open with a title and hold a colon.
+        assert_eq!(
+            split_speaker("Mr. Speaker, Sir, as amended, the Motion will read as follows: THAT"),
+            None
+        );
+        assert_eq!(
+            split_speaker("Mr. Mbui asked the Minister for Local Government:-"),
+            None
+        );
     }
 
     #[test]
