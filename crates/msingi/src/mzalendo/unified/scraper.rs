@@ -2,8 +2,10 @@ use chrono::NaiveDate;
 use futures::future;
 
 use crate::{
-    archive::scraper::WebScraper as ArchiveScraper,
-    current::scraper::WebScraper as CurrentScraper,
+    mzalendo::{
+        archive::scraper::WebScraper as ArchiveScraper,
+        current::scraper::WebScraper as CurrentScraper,
+    },
     parliament::{scraper::WebScraper as ParliamentScraper, types::ParliamentHansardCrawl},
     slug,
     types::House,
@@ -64,9 +66,9 @@ impl SittingListOptions {
 #[derive(Debug, thiserror::Error)]
 pub enum ScraperError {
     #[error(transparent)]
-    Archive(#[from] crate::archive::scraper::ScraperError),
+    Archive(#[from] crate::mzalendo::archive::scraper::ScraperError),
     #[error(transparent)]
-    Current(#[from] crate::current::scraper::ScraperError),
+    Current(#[from] crate::mzalendo::current::scraper::ScraperError),
     #[error(transparent)]
     Parliament(#[from] crate::parliament::scraper::ScraperError),
 }
