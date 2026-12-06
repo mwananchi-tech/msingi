@@ -181,8 +181,18 @@ sometimes print the wrong seat for the right member. Presiding officers'
 "(Hon. Name, Party)" tags, nominated members and senators carry no seat and
 are never rejected.
 
-Every linking pass applies the check, and a speaker whose profile link is
-rejected falls back to the name match. `link_speakers_to_members` (member
+Migration `0030_speaker_name_check.sql` adds a check that needs no seat,
+since many Senate names carry none ("Sen. Mumma"). A profile link is also
+rejected when its member scores below 0.45 on the name while another member
+of the same House scores 0.9 or more: mzalendo linked "Sen. Mumma" to Boy
+Issa Juma. A link the name matches reasonably well is never overruled by the
+name alone. It also reads seats printed without a party ("(Homa Bay Town)"),
+and a presiding officer's name never states a seat, since the brackets in
+"The Temporary Speaker (David Ochieng')" hold a person.
+
+Every linking pass applies the checks, and a speaker whose profile link is
+rejected falls back to the name match. When that speaker's name states no
+seat, the name match must score 0.9 or more, because nothing else checks it. `link_speakers_to_members` (member
 ingest and the `speaker-links` target) first clears the links the check now
 refuses and marks those speakers' `topic_speakers` and
 `bill_mention_speakers` summaries stale, since the prompts name the linked
