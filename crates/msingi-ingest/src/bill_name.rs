@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use msingi::dates::parliament_for_date;
 use regex::Regex;
 use uuid::Uuid;
 
@@ -55,6 +56,9 @@ pub struct BillNamingState {
     pub mention_count: i64,
     /// When the tracker page was last read for this bill's name.
     pub name_checked_at: Option<DateTime<Utc>>,
+    /// The Kenya Law bill this row is linked to. Rows linked to two
+    /// different Kenya Law bills are two bills.
+    pub kenya_law_work: Option<String>,
 }
 
 impl BillNamingState {
@@ -588,6 +592,11 @@ fn states_identity(bill: &BillNamingState) -> bool {
 /// anything else is unknown and does not rule a merge out. The year of debate
 /// is not used: one bill is often debated across two years.
 fn same_bill_number(a: &BillNamingState, b: &BillNamingState) -> bool {
+    if let (Some(a), Some(b)) = (&a.kenya_law_work, &b.kenya_law_work)
+        && a != b
+    {
+        return false;
+    }
     if let (Some(a), Some(b)) = (
         a.bill_number.as_deref().and_then(number_key),
         b.bill_number.as_deref().and_then(number_key),
@@ -598,6 +607,23 @@ fn same_bill_number(a: &BillNamingState, b: &BillNamingState) -> bool {
         (Some(a), Some(b)) => a == b,
         _ => true,
     }
+}
+
+/// Whether a bill of `year` can still be before the House in `debated`: not
+/// later, and both years within one Parliament.
+fn could_be_debated_in(year: i32, debated: i32) -> bool {
+    let parliaments = |year: i32| {
+        [(1, 1), (12, 31)]
+            .into_iter()
+            .filter_map(|(month, day)| NaiveDate::from_ymd_opt(year, month, day))
+            .map(parliament_for_date)
+            .collect::<Vec<_>>()
+    };
+    let debated_in = parliaments(debated);
+    year <= debated
+        && parliaments(year)
+            .iter()
+            .any(|parliament| debated_in.contains(parliament))
 }
 
 /// The names a distinct bill can take when its plain name belongs to another
@@ -694,13 +720,23 @@ pub fn plan_names(
             }
         }
         // A row with nothing stated joins the bill of the year it was
-        // debated, or the most complete bill when no year matches.
+        // debated, or the most complete bill when no year matches. Bills
+        // lapse when a Parliament ends, so a bill from an earlier Parliament
+        // (a 2014 bill Kenya Law lists, for a row debated in 2023) is never
+        // the one.
         for index in unstated {
             let debated = bills[index].debated_year;
             let target = group_clusters
                 .iter()
                 .position(|cluster| debated.is_some() && bills[cluster[0]].year == debated)
-                .or((!group_clusters.is_empty()).then_some(0));
+                .or_else(|| {
+                    group_clusters.iter().position(|cluster| {
+                        match (bills[cluster[0]].year, debated) {
+                            (Some(year), Some(debated)) => could_be_debated_in(year, debated),
+                            _ => true,
+                        }
+                    })
+                });
             match target {
                 Some(position) => group_clusters[position].push(index),
                 None => group_clusters.push(vec![index]),
@@ -854,6 +890,7 @@ mod tests {
             tracker_url: None,
             mention_count: 1,
             name_checked_at: None,
+            kenya_law_work: None,
         }
     }
 
@@ -1139,6 +1176,44 @@ mod tests {
         assert_eq!(plan.merges.len(), 1);
         assert_eq!(plan.merges[0].duplicate, Uuid::from_u128(3));
         assert_eq!(plan.merges[0].survivor, Uuid::from_u128(2));
+    }
+
+    #[test]
+    fn rows_linked_to_two_kenya_law_bills_stay_apart() {
+        let mut house = bill(
+            1,
+            "County Governments Additional Allocations Bill, 2025",
+            None,
+            Some(2025),
+        );
+        house.kenya_law_work = Some("/akn/ke/bill/na/2025/12".to_string());
+        let mut senate = bill(
+            2,
+            "County Governments Additional Allocations Bill, 2025 (Senate)",
+            None,
+            Some(2025),
+        );
+        senate.kenya_law_work = Some("/akn/ke/bill/senate/2025/3".to_string());
+        let plan = plan_names(&[house, senate], &HashMap::new());
+        assert!(plan.merges.is_empty());
+    }
+
+    #[test]
+    fn an_undated_row_never_joins_a_bill_of_an_earlier_parliament() {
+        // Kenya Law lists a 2014 Universities (Amendment) Bill; the row we
+        // debated in 2023 is a later bill of the same name.
+        let mut debated = bill(1, "Universities (Amendment) Bill", None, None);
+        debated.debated_year = Some(2023);
+        let bills = vec![
+            debated,
+            bill(2, "Universities (Amendment) Bill, 2014", None, Some(2014)),
+        ];
+        let plan = plan_names(&bills, &HashMap::new());
+        assert!(plan.merges.is_empty());
+        assert!(could_be_debated_in(2022, 2023));
+        assert!(could_be_debated_in(2023, 2026));
+        assert!(!could_be_debated_in(2019, 2023));
+        assert!(!could_be_debated_in(2024, 2023));
     }
 
     #[test]

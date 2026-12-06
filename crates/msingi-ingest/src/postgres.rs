@@ -4,13 +4,15 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use msingi::{HansardSitting, House};
+use msingi::{CommitteeDetail, HansardSitting, House, KenyaLawBill};
 
 use crate::{
     Result,
     bill_match::BillIdentity,
     bill_name::{BillNamePlan, BillNamingState},
+    committees::{HouseMember, external_key as committee_external_key},
     extract::{ExtractedBillMention, ExtractedTopic},
+    kenya_law_bills::HeldBill,
     news::{MatchTerms, NewsArticle, NewsSubject, NewsSubjectKind},
     parliament_sources::{HeldSitting, PARLIAMENT_SOURCE_KEY, known_session},
     store::{
@@ -65,6 +67,20 @@ const SPEAKER_NAME_CHECK_MIGRATION: &str =
     include_str!("../migrations/0030_speaker_name_check.sql");
 #[cfg(test)]
 const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parliament_source.sql");
+#[cfg(test)]
+const KENYA_LAW_MIGRATION: &str = include_str!("../migrations/0032_kenya_law.sql");
+#[cfg(test)]
+const COMMITTEES_MIGRATION: &str = include_str!("../migrations/0033_committees.sql");
+
+/// id, name, bill_number, year, kenya_law_work, first debate
+type HeldBillRow = (
+    Uuid,
+    String,
+    Option<String>,
+    Option<i32>,
+    Option<String>,
+    Option<NaiveDate>,
+);
 
 /// id, house, date, session_type, pdf_url, youtube_url
 type HeldSittingRow = (
@@ -144,6 +160,10 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0030_speaker_name_check.sql"),
     "\n",
     include_str!("../migrations/0031_parliament_source.sql"),
+    "\n",
+    include_str!("../migrations/0032_kenya_law.sql"),
+    "\n",
+    include_str!("../migrations/0033_committees.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -242,6 +262,238 @@ impl PostgresStore {
 
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// The members of both Houses in one parliament, for matching committee
+    /// members.
+    pub async fn house_members(&self, parliament: &str) -> Result<Vec<HouseMember>> {
+        let rows: Vec<(Uuid, String, String)> =
+            sqlx::query_as("SELECT id, house, name FROM members WHERE parliament = $1")
+                .persistent(false)
+                .bind(parliament)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, house, name)| {
+                let house = match house.as_str() {
+                    "National Assembly" => House::NationalAssembly,
+                    "Senate" => House::Senate,
+                    _ => return None,
+                };
+                Some(HouseMember { id, house, name })
+            })
+            .collect())
+    }
+
+    /// Store one committee's page in one transaction: the committee, then
+    /// its members and reports. Members and reports the page no longer lists
+    /// are marked inactive, never deleted.
+    pub async fn store_committee(
+        &self,
+        detail: &CommitteeDetail,
+        links: &HashMap<String, Uuid>,
+    ) -> Result<()> {
+        let committee = &detail.committee;
+        let mut tx = self.pool.begin().await?;
+        let (committee_id,): (Uuid,) = sqlx::query_as(
+            r#"
+            INSERT INTO committees (house, parliament, name, category, url, external_key)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (parliament, house, external_key) DO UPDATE SET
+                name = EXCLUDED.name,
+                category = EXCLUDED.category,
+                url = EXCLUDED.url,
+                active = true,
+                last_seen_at = now(),
+                updated_at = CASE
+                    WHEN (committees.name, committees.category, committees.url, committees.active)
+                         IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.category, EXCLUDED.url, true)
+                    THEN now() ELSE committees.updated_at END
+            RETURNING id
+            "#,
+        )
+        .persistent(false)
+        .bind(committee.house.to_string())
+        .bind(&committee.parliament)
+        .bind(&committee.name)
+        .bind(committee.category.as_deref())
+        .bind(&committee.url)
+        .bind(committee_external_key(committee))
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE committee_members SET active = false WHERE committee_id = $1")
+            .persistent(false)
+            .bind(committee_id)
+            .execute(&mut *tx)
+            .await?;
+        for member in &detail.members {
+            sqlx::query(
+                r#"
+                INSERT INTO committee_members
+                    (committee_id, member_id, printed_name, role, profile_url)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (committee_id, printed_name) DO UPDATE SET
+                    member_id = EXCLUDED.member_id,
+                    role = EXCLUDED.role,
+                    profile_url = EXCLUDED.profile_url,
+                    active = true,
+                    last_seen_at = now()
+                "#,
+            )
+            .persistent(false)
+            .bind(committee_id)
+            .bind(links.get(&member.name))
+            .bind(&member.name)
+            .bind(member.role.as_str())
+            .bind(member.profile_url.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query("UPDATE committee_reports SET active = false WHERE committee_id = $1")
+            .persistent(false)
+            .bind(committee_id)
+            .execute(&mut *tx)
+            .await?;
+        for report in &detail.reports {
+            sqlx::query(
+                r#"
+                INSERT INTO committee_reports
+                    (committee_id, title, url, file_name, uploaded_month)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (committee_id, url) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    file_name = EXCLUDED.file_name,
+                    uploaded_month = EXCLUDED.uploaded_month,
+                    active = true,
+                    last_seen_at = now()
+                "#,
+            )
+            .persistent(false)
+            .bind(committee_id)
+            .bind(&report.title)
+            .bind(&report.url)
+            .bind(report.file_name.as_deref())
+            .bind(report.uploaded)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Mark a House's committees in a parliament inactive when a complete
+    /// read of its menu no longer lists them. Returns how many were marked.
+    pub async fn deactivate_committees(
+        &self,
+        house: House,
+        parliament: &str,
+        keep: &[String],
+    ) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE committees SET active = false, updated_at = now()
+            WHERE house = $1 AND parliament = $2 AND active
+              AND NOT (external_key = ANY($3))
+            "#,
+        )
+        .persistent(false)
+        .bind(house.to_string())
+        .bind(parliament)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Every bill, as the Kenya Law matcher sees it.
+    pub async fn held_bills(&self) -> Result<Vec<HeldBill>> {
+        let rows: Vec<HeldBillRow> = sqlx::query_as(
+            r#"
+                SELECT b.id, b.name, b.bill_number, b.year, b.kenya_law_work,
+                       (SELECT min(bm.date) FROM bill_mentions bm WHERE bm.bill_id = b.id)
+                FROM bills b
+                ORDER BY b.id
+                "#,
+        )
+        .persistent(false)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, name, bill_number, year, kenya_law_work, first_debated)| HeldBill {
+                    id,
+                    name,
+                    bill_number,
+                    year,
+                    kenya_law_work,
+                    first_debated,
+                },
+            )
+            .collect())
+    }
+
+    /// Link a held bill to its Kenya Law entry. Fills the year, number and
+    /// House only where the bill has none, and leaves the name alone. A bill
+    /// already linked the same way is not touched.
+    pub async fn link_kenya_law_bill(&self, bill_id: Uuid, bill: &KenyaLawBill) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE bills SET
+                kenya_law_url  = $2,
+                kenya_law_work = $3,
+                kenya_law_date = $4,
+                house          = COALESCE(house, $5),
+                year           = COALESCE(year, $6),
+                bill_number    = COALESCE(bill_number, $7),
+                updated_at     = now()
+            WHERE id = $1
+              AND (kenya_law_url  IS DISTINCT FROM $2
+                OR kenya_law_work IS DISTINCT FROM $3
+                OR kenya_law_date IS DISTINCT FROM $4
+                OR house IS NULL OR year IS NULL
+                OR (bill_number IS NULL AND $7::text IS NOT NULL))
+            "#,
+        )
+        .persistent(false)
+        .bind(bill_id)
+        .bind(&bill.url)
+        .bind(&bill.work)
+        .bind(bill.date)
+        .bind(bill.house.to_string())
+        .bind(bill.year)
+        .bind(bill.bill_number())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Add a bill only Kenya Law knows. Returns false when the name is
+    /// already taken, so nothing was added.
+    pub async fn insert_kenya_law_bill(&self, name: &str, bill: &KenyaLawBill) -> Result<bool> {
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO bills (id, name, bill_number, year, house,
+                               kenya_law_url, kenya_law_work, kenya_law_date,
+                               name_source, updated_at)
+            VALUES (uuid_generate_v4(), $1, $2, $3, $4, $5, $6, $7, 'kenya-law', now())
+            ON CONFLICT (name) DO NOTHING
+            "#,
+        )
+        .persistent(false)
+        .bind(name)
+        .bind(bill.bill_number())
+        .bind(bill.year)
+        .bind(bill.house.to_string())
+        .bind(&bill.url)
+        .bind(&bill.work)
+        .bind(bill.date)
+        .execute(&self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
     }
 
     /// Every sitting of a parliament, as the Parliament PDF matcher sees it.
@@ -1671,13 +1923,15 @@ impl DataStore for PostgresStore {
             Option<String>,
             i64,
             Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
         )> = sqlx::query_as(
             r#"
             SELECT b.id, b.name, b.bill_number, b.year,
                    (SELECT min(bm.date) FROM bill_mentions bm WHERE bm.bill_id = b.id),
                    b.tracker_url,
                    (SELECT count(*) FROM bill_mentions bm WHERE bm.bill_id = b.id),
-                   b.name_checked_at
+                   b.name_checked_at,
+                   b.kenya_law_work
             FROM bills b
             ORDER BY b.id
             "#,
@@ -1688,7 +1942,17 @@ impl DataStore for PostgresStore {
         Ok(rows
             .into_iter()
             .map(
-                |(id, name, bill_number, year, first_debate, tracker_url, debates, checked)| {
+                |(
+                    id,
+                    name,
+                    bill_number,
+                    year,
+                    first_debate,
+                    tracker_url,
+                    debates,
+                    checked,
+                    kenya_law_work,
+                )| {
                     BillNamingState {
                         id,
                         name,
@@ -1698,6 +1962,7 @@ impl DataStore for PostgresStore {
                         tracker_url,
                         mention_count: debates,
                         name_checked_at: checked,
+                        kenya_law_work,
                     }
                 },
             )
@@ -1914,6 +2179,10 @@ impl DataStore for PostgresStore {
                         b.stage_checked_at, d.stage_checked_at),
                     document_url = COALESCE(b.document_url, d.document_url),
                     document_kind = COALESCE(b.document_kind, d.document_kind),
+                    kenya_law_url = COALESCE(b.kenya_law_url, d.kenya_law_url),
+                    kenya_law_work = COALESCE(b.kenya_law_work, d.kenya_law_work),
+                    kenya_law_date = COALESCE(b.kenya_law_date, d.kenya_law_date),
+                    house = COALESCE(b.house, d.house),
                     document_checked_at = greatest(
                         b.document_checked_at, d.document_checked_at),
                     name_source = COALESCE(b.name_source, d.name_source),
@@ -2931,12 +3200,12 @@ impl DataStore for PostgresStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        BILL_DOCUMENT_MIGRATION, BILL_NAME_MIGRATION, BILL_STAGE_MIGRATION,
+        BILL_DOCUMENT_MIGRATION, BILL_NAME_MIGRATION, BILL_STAGE_MIGRATION, COMMITTEES_MIGRATION,
         DERIVED_RECONCILIATION_MIGRATION, FIND_CANONICAL_MEMBER_SQL,
         FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
         INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
-        MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS, NEWS_MIGRATION,
-        PARLIAMENT_SOURCE_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
+        KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS,
+        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
         SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
         SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
         SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
@@ -2992,7 +3261,11 @@ mod tests {
         assert!(speaker_seats_position < speaker_name_check_position);
         let parliament_source_position = MIGRATIONS.find(PARLIAMENT_SOURCE_MIGRATION).unwrap();
         assert!(speaker_name_check_position < parliament_source_position);
-        assert!(MIGRATIONS.ends_with(PARLIAMENT_SOURCE_MIGRATION));
+        let kenya_law_position = MIGRATIONS.find(KENYA_LAW_MIGRATION).unwrap();
+        assert!(parliament_source_position < kenya_law_position);
+        let committees_position = MIGRATIONS.find(COMMITTEES_MIGRATION).unwrap();
+        assert!(kenya_law_position < committees_position);
+        assert!(MIGRATIONS.ends_with(COMMITTEES_MIGRATION));
     }
 
     #[test]

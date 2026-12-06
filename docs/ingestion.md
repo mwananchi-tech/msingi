@@ -25,7 +25,8 @@ Mzalendo's two site generations, and Parliament's own site:
 |---|---|---|
 | `mzalendo-archive` | `info.mzalendo.com` | Sittings before **2013-03-28** (HTML parsing) |
 | `mzalendo-current` | `mzalendo.com` | Sittings on/after the cutoff (HTML listing + official PDF transcript) |
-| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Transcripts still come from mzalendo until #132. |
+| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Committees, their members and reports, by the `committees` enrichment target (#152). Transcripts still come from mzalendo until #132. |
+| `kenya-law` | `kenyalaw.org` | Every bill both Houses have printed since 2013, linked to our bills and added where we hold none, by the `kenya-law-bills` enrichment target (#151). See [docs/enrichment.md](enrichment.md#the-kenya-law-bills-target-no-llm). |
 
 Parliament's listings are paged Drupal tables, one per House, filtered by `field_parliament_value` (`2013` for the 11th Parliament, `2017` to `2021` for the 12th, `2022` for the 13th). The scraper reads only the main table, since every page repeats a sidebar of the latest documents, and sends at most one request a second. Each PDF's sitting date and session come from its hand-typed file name, so they are a hint until the PDF's cover page confirms them. Rows that are not Hansards, have no readable date, or re-upload a file already listed come back in `skipped`.
 
@@ -52,7 +53,7 @@ Anything else is reported, not guessed: unmatched PDFs (with held sittings withi
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.
 
-`sitting_source_keys()` in `pipeline.rs` decides which source keys a sitting ingest claims: archive only if the range ends before the cutoff, current only if it starts on/after the cutoff or no dates are given, both if the range spans it. The scraper itself (`unified/scraper.rs`) routes listings the same way and merges both sources in parallel for spanning ranges.
+`sitting_source_keys()` in `pipeline.rs` decides which source keys a sitting ingest claims: archive only if the range ends before the cutoff, current only if it starts on/after the cutoff or no dates are given, both if the range spans it. The scraper itself (`mzalendo/unified/scraper.rs`) routes listings the same way and merges both sources in parallel for spanning ranges.
 
 Identity is decoupled from URLs because the current site has been redesigned:
 
