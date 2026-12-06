@@ -978,6 +978,9 @@ impl RunAccumulator {
     }
 
     fn record_failure(&mut self, item: &str, stage: &str, error: &impl std::fmt::Display) {
+        // Logged as it happens: the run row only shows failures once the run
+        // finishes, and a long run can fail every item for hours unseen.
+        log::warn!("{stage} failed for {item}: {error}");
         self.failed += 1;
         self.failures.push(serde_json::json!({
             "item": item,
