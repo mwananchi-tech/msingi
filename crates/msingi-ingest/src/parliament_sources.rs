@@ -415,6 +415,12 @@ pub struct ParliamentSourcesReport {
     pub ambiguous: Vec<ReportRow>,
     pub session_conflicts: Vec<ReportRow>,
     pub cover_errors: Vec<ReportRow>,
+    /// PDFs that matched a sitting but could not be attached because the
+    /// write failed (a dropped pooled connection, say). A rerun attaches
+    /// them; one failure no longer stops the rest.
+    pub store_errors: Vec<ReportRow>,
+    /// Listed videos that were confirmed but could not be written.
+    pub video_errors: Vec<ReportRow>,
     /// PDFs whose first page dates the sitting differently from the file
     /// name. The first page's date was used.
     pub cover_dates_differ: Vec<ReportRow>,
@@ -443,13 +449,14 @@ impl ParliamentSourcesReport {
     /// (now or before), failed (its cover could not be read) or skipped.
     pub fn completion(&self) -> IngestionRunCompletion {
         let succeeded = self.attached_total() + self.already_attached;
-        let failed = self.cover_errors.len() as u64;
+        let failed = (self.cover_errors.len() + self.store_errors.len()) as u64;
         let skipped = self.listed - succeeded - failed;
         let left_out = self.unmatched.len()
             + self.ambiguous.len()
             + self.session_conflicts.len()
-            + self.cover_errors.len();
-        let status = if left_out == 0 {
+            + self.cover_errors.len()
+            + self.store_errors.len();
+        let status = if left_out == 0 && self.video_errors.is_empty() {
             IngestionRunStatus::Succeeded
         } else {
             IngestionRunStatus::Partial
@@ -461,14 +468,20 @@ impl ParliamentSourcesReport {
             succeeded,
             skipped,
             failed,
-            error_message: (left_out > 0)
-                .then(|| format!("{left_out} Parliament PDF(s) were not attached to a sitting")),
-            error_metadata: if left_out > 0 {
+            error_message: (left_out > 0 || !self.video_errors.is_empty()).then(|| {
+                format!(
+                    "{left_out} Parliament PDF(s) were not attached to a sitting, {} video(s) not written",
+                    self.video_errors.len()
+                )
+            }),
+            error_metadata: if left_out > 0 || !self.video_errors.is_empty() {
                 serde_json::json!({
                     "unmatched": self.unmatched,
                     "ambiguous": self.ambiguous,
                     "session_conflicts": self.session_conflicts,
                     "cover_errors": self.cover_errors,
+                    "store_errors": self.store_errors,
+                    "video_errors": self.video_errors,
                     "cover_dates_differ": self.cover_dates_differ,
                     "videos_differ": self.videos_differ,
                     "videos_unconfirmed": self.videos_unconfirmed,
@@ -543,7 +556,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                 listing,
                 dry_run,
             )
-            .await?;
+            .await;
             continue;
         }
 
@@ -608,9 +621,19 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                         "youtube_url": listing.youtube_url,
                         "match": basis.as_str(),
                     });
-                    store
+                    if let Err(error) = store
                         .attach_parliament_pdf(sitting_id, &listing.pdf_url, &metadata)
-                        .await?;
+                        .await
+                    {
+                        log::warn!(
+                            "parliament-sources: could not attach {}: {error}",
+                            listing.file_name
+                        );
+                        report
+                            .store_errors
+                            .push(ReportRow::new(listing).with_detail(error.to_string()));
+                        continue;
+                    }
                 }
                 if let Some(key) = identity.external_key {
                     attached_before.insert(key, sitting_id);
@@ -625,7 +648,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                     listing,
                     dry_run,
                 )
-                .await?;
+                .await;
             }
             MatchOutcome::Unmatched => {
                 let mut row = ReportRow::new(listing);
@@ -671,19 +694,19 @@ async fn record_video(
     sitting_id: Uuid,
     listing: &ParliamentHansardListing,
     dry_run: bool,
-) -> Result<()> {
+) {
     let Some(listed) = listing
         .youtube_url
         .as_deref()
         .and_then(canonical_youtube_url)
     else {
-        return Ok(());
+        return;
     };
     let Some((house, date)) = sitting_days.get(&sitting_id).copied() else {
-        return Ok(());
+        return;
     };
     let Some(held) = videos.get_mut(&sitting_id) else {
-        return Ok(());
+        return;
     };
     match held {
         None => {
@@ -693,8 +716,14 @@ async fn record_video(
                 .map(|t| title_names_sitting(t, house, date))
             {
                 Some(VideoTitle::Names) => {
-                    if !dry_run {
-                        store.set_sitting_youtube_url(sitting_id, &listed).await?;
+                    if !dry_run
+                        && let Err(error) = store.set_sitting_youtube_url(sitting_id, &listed).await
+                    {
+                        log::warn!("parliament-sources: could not set video {listed}: {error}");
+                        report
+                            .video_errors
+                            .push(ReportRow::new(listing).with_detail(error.to_string()));
+                        return;
                     }
                     *held = Some(listed);
                     report.videos_set += 1;
@@ -716,11 +745,51 @@ async fn record_video(
             .videos_differ
             .push(ReportRow::new(listing).with_detail(format!("held: {held}; listed: {listed}"))),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_write_is_a_failed_row_and_the_run_is_partial() {
+        let row = ReportRow::new(&ParliamentHansardListing {
+            house: House::Senate,
+            parliament: "13th-parliament".into(),
+            date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            session_type: Some("Afternoon Sitting".into()),
+            pdf_url: "https://www.parliament.go.ke/sites/default/files/2026-11/x.pdf".into(),
+            file_name: "x".into(),
+            youtube_url: None,
+        });
+        let mut report = ParliamentSourcesReport {
+            parliament: "13th-parliament".into(),
+            listed: 3,
+            already_attached: 1,
+            ..Default::default()
+        };
+        report.attached.insert("only_sitting", 1);
+        report.store_errors.push(row.clone());
+        let completion = report.completion();
+        assert_eq!(completion.succeeded, 2);
+        assert_eq!(completion.failed, 1);
+        assert_eq!(completion.skipped, 0);
+        assert_eq!(completion.status, IngestionRunStatus::Partial);
+        assert!(completion.validate().is_ok());
+
+        // A video that could not be written leaves the PDF attached but
+        // still makes the run partial.
+        let mut report = ParliamentSourcesReport {
+            parliament: "13th-parliament".into(),
+            listed: 1,
+            ..Default::default()
+        };
+        report.attached.insert("only_sitting", 1);
+        report.video_errors.push(row);
+        let completion = report.completion();
+        assert_eq!(completion.failed, 0);
+        assert_eq!(completion.status, IngestionRunStatus::Partial);
+        assert!(completion.validate().is_ok());
+    }
     use super::*;
 
     const PDF: &str = "https://www.parliament.go.ke/sites/default/files/2026-11/The%20Hansard%20-%20Wednesday%2C%2025%20November%202026%20%28A%29.pdf";
