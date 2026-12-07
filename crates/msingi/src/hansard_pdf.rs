@@ -46,26 +46,23 @@ static JOINT_SITTING_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The Chairperson)[^:]{0,150}):\s*(?P<content>.*)$",
+        r"^(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The (?:Temporary )?Chairperson)[^:]{0,150}):\s*(?P<content>.*)$",
     )
     .expect("valid PDF speaker regex")
 });
 static MARKED_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The Chairperson)[^*:\n]{0,150})\*\*(?P<suffix>\s*\([^:\n]{0,100}\))?:",
+        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The (?:Temporary )?Chairperson)[^*:\n]{0,150})\*\*(?P<suffix>\s*\([^:*\n]{0,100}\))?(?:\*\*)?:",
     )
     .expect("valid marked speaker regex")
 });
 static MARKED_SPEAKER_INNER_COLON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The Chairperson)[^*:\n]{0,150}):\*\*",
+        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The (?:Temporary )?Chairperson)[^*:\n]{0,150}):\*\*",
     )
     .expect("valid marked speaker regex")
 });
-static MALFORMED_MARKED_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\*\*(?P<speaker>The (?:Deputy |Temporary )?Speaker \(\*\*Hon\.[^:\n]{0,100}\)):")
-        .expect("valid malformed marked speaker regex")
-});
+
 static MARKED_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\*\*(?P<heading>[A-Z][A-Z0-9 &'(),./-]{2,150})\*\*")
         .expect("valid marked heading regex")
@@ -92,15 +89,25 @@ static MARKED_OLD_ASKED_RE: LazyLock<Regex> = LazyLock::new(|| {
 // "**The Deputy Prime Minister and Minister for**\n**Finance** (Dr. Oburu):".
 static MARKED_SPLIT_OFFICE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"\*\*(?P<first>The [^*\n]{{3,150}})\*\*[ \t]*\n?[ \t]*\*\*(?P<second>[^*\n]{{1,120}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.)\s[^():\n]{{1,80}}\)):"
+        r"\*\*(?P<first>The [^*\n]{{3,150}})\*\*[ \t]*\n?[ \t]*\*\*(?P<second>[^*\n]{{1,120}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^():\n]{{1,80}}\)):"
     ))
     .expect("valid split office regex")
 });
 static MARKED_OFFICE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"\*\*(?P<office>The [^*:\n]{{3,200}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.)\s[^():\n]{{1,80}}\)):"
+        r"\*\*(?P<office>The [^*:\n]{{3,200}})\*\*(?P<suffix>,?\s*\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^:*\n]{{1,80}}?\))(?:\*\*)?:"
     ))
     .expect("valid office regex")
+});
+// An office whose bold run closes inside the bracket, as in quick
+// question-and-answer exchanges: "**The Counsel for the Deputy Governor
+// (**Mr. Katwa Kigen):" or "**The Deputy Speaker (**Sen. Kathuri):". It
+// may come mid-paragraph, right after the previous speaker's answer (#177).
+static MALFORMED_MARKED_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\*\*(?P<office>The [^*:(\n]{{2,200}}?)\s*\(\*\*(?P<name>(?:{OLD_TITLE}|Hon\.|Sen\.)\s[^():*\n]{{1,80}})\):"
+    ))
+    .expect("valid malformed marked speaker regex")
 });
 // The same labels once on a line of their own. A member's name is a few
 // capitalised words, so "Mr. Speaker, Sir, as amended, the Motion reads:"
@@ -113,7 +120,7 @@ static OLD_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static OFFICE_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?P<speaker>The [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.)\s[^():]{{1,80}}\))\s*:\s*(?P<content>.*)$"
+        r"^(?P<speaker>The [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^:]{{1,80}}?\))\s*:\s*(?P<content>.*)$"
     ))
     .expect("valid office speaker regex")
 });
@@ -400,7 +407,10 @@ fn normalize(text: &str) -> String {
 }
 
 fn prepare_markdown(markdown: &str) -> String {
-    let without_superscript_tags = SUPERSCRIPT_TAG_RE.replace_all(markdown, "");
+    // A label's closing bracket and colon set in bold on their own, as in
+    // "**The Speaker** (Hon. Kingi**):**", reads as the plain "(Hon. Kingi):".
+    let markdown = markdown.replace("**):**", "):");
+    let without_superscript_tags = SUPERSCRIPT_TAG_RE.replace_all(&markdown, "");
     let with_split_offices = MARKED_SPLIT_OFFICE_RE
         .replace_all(
             &without_superscript_tags,
@@ -417,7 +427,7 @@ fn prepare_markdown(markdown: &str) -> String {
         .replace_all(&with_old_questions, "\n${speaker}:\n")
         .into_owned();
     let with_malformed_speakers = MALFORMED_MARKED_SPEAKER_RE
-        .replace_all(&with_old_speakers, "\n${speaker}:\n")
+        .replace_all(&with_old_speakers, "\n${office} (${name}):\n")
         .into_owned();
     let with_inner_colons = MARKED_SPEAKER_INNER_COLON_RE
         .replace_all(&with_malformed_speakers, "\n${speaker}:\n")
@@ -504,11 +514,18 @@ fn split_speaker(text: &str) -> Option<(&str, &str)> {
         .captures(text)
         .or_else(|| OLD_SPEAKER_RE.captures(text))
         .or_else(|| OFFICE_SPEAKER_RE.captures(text))?;
-    Some((
-        captures.name("speaker")?.as_str().trim(),
-        captures.name("content")?.as_str().trim(),
-    ))
+    let speaker = captures.name("speaker")?.as_str().trim();
+    // Speech that opens with a title and has a colon later, such as "Hon.
+    // Members, the results are as follows:", is not a label. A label never
+    // runs on into a clause after a comma or past a question or exclamation.
+    if NOT_A_LABEL_RE.is_match(speaker) {
+        return None;
+    }
+    Some((speaker, captures.name("content")?.as_str().trim()))
 }
+
+static NOT_A_LABEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r",\s+[a-z]|[?!]\s").expect("valid not-a-label regex"));
 
 fn is_procedural_note(text: &str) -> bool {
     (text.starts_with('(') && text.ends_with(')')) || (text.starts_with('[') && text.ends_with(']'))
@@ -1009,6 +1026,55 @@ Petition.
         assert_eq!(
             split_speaker("Mr. Mbui asked the Minister for Local Government:-"),
             None
+        );
+    }
+
+    #[test]
+    fn splits_turns_whose_label_closes_its_bold_inside_the_bracket() {
+        // The Senate's impeachment hearing of 14 March 2024 (#177): each
+        // question follows the witness's answer on the same line, and the
+        // bold run of counsel's label ends inside the bracket.
+        let markdown = "**Mr. David Haggai Oyagi**: Yes, I know. **The Counsel for the Deputy Governor (**Mr. Katwa Kigen): Since when? **Mr. David Haggai Oyagi**: This morning. **The Deputy Speaker (**Sen. Kathuri): Order! **The Speaker** (Hon. Kingi)**:** Counsel, proceed. **The Senate Majority Leader** (Sen. Cheruiyot): Thank you. **The Temporary Chairperson** (Sen. Mumma): Proceed. **The Speaker** (Hon. Kingi**):** Next Order. **The Temporary Chairperson** (Sen. Wakili Sigei): Hon. Members, the results are as follows: AYES 32. **The Speaker** (Hon. Kingi): Hon. Cabinet Secretary, proceed. **The Cabinet Secretary for Interior and National Administration**, (Hon. (Prof.) (Kithure Kindiki): Mr. Speaker, Sir.";
+        let text = prepare_markdown(markdown);
+        let blocks: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let sections = parse_sections(&blocks);
+        let turns: Vec<(&str, &str)> = sections
+            .iter()
+            .flat_map(|section| section.contributions.iter())
+            .map(|c| (c.speaker_name.as_str(), c.content.as_str()))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                ("Mr. David Haggai Oyagi", "Yes, I know."),
+                (
+                    "The Counsel for the Deputy Governor (Mr. Katwa Kigen)",
+                    "Since when?"
+                ),
+                ("Mr. David Haggai Oyagi", "This morning."),
+                ("The Deputy Speaker (Sen. Kathuri)", "Order!"),
+                ("The Speaker (Hon. Kingi)", "Counsel, proceed."),
+                ("The Senate Majority Leader (Sen. Cheruiyot)", "Thank you."),
+                ("The Temporary Chairperson (Sen. Mumma)", "Proceed."),
+                ("The Speaker (Hon. Kingi)", "Next Order."),
+                (
+                    "The Temporary Chairperson (Sen. Wakili Sigei)",
+                    "Hon. Members, the results are as follows: AYES 32."
+                ),
+                (
+                    "The Speaker (Hon. Kingi)",
+                    "Hon. Cabinet Secretary, proceed."
+                ),
+                (
+                    "The Cabinet Secretary for Interior and National Administration, (Hon. (Prof.) (Kithure Kindiki)",
+                    "Mr. Speaker, Sir."
+                ),
+            ]
         );
     }
 
