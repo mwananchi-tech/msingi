@@ -1,7 +1,4 @@
-use chrono::{NaiveDate, NaiveTime};
-use serde::{Deserialize, Serialize};
-use std::fmt::Display;
-use ts_rs::TS;
+use chrono::NaiveDate;
 
 /// Options for [`HansardScraper::list_sittings`].
 ///
@@ -30,69 +27,12 @@ pub struct SittingListOptions {
 
 pub use crate::mzalendo::current::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
-    BillTrackerPage, Member, MemberProfile, ParliamentaryActivity, StandingEnd, VoteRecord,
+    BillTrackerPage, MemberProfile, ParliamentaryActivity, StandingEnd, VoteRecord,
 };
-pub use crate::types::House;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataSource {
-    Archive,
-    Current,
-}
-
-impl Display for DataSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DataSource::Archive => write!(f, "{}", crate::mzalendo::archive::BASE_URL),
-            DataSource::Current => write!(f, "{}", crate::mzalendo::current::BASE_URL),
-        }
-    }
-}
-
-impl Serialize for DataSource {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for DataSource {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        match s.as_str() {
-            "archive" | "https://info.mzalendo.com" => Ok(DataSource::Archive),
-            "current" | "https://mzalendo.com" => Ok(DataSource::Current),
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &[
-                    "archive",
-                    "current",
-                    "https://info.mzalendo.com",
-                    "https://mzalendo.com",
-                ],
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HansardListing {
-    pub house: House,
-    pub date: NaiveDate,
-    pub url: String,
-    pub title: String,
-    pub session_type: Option<String>,
-    pub start_time: Option<NaiveTime>,
-    pub end_time: Option<NaiveTime>,
-    pub source: DataSource,
-    pub kind: HansardListingKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HansardListingKind {
-    Transcript,
-    ExternalPdf,
-}
+use crate::types::{
+    Contribution, DataSource, HansardListing, HansardListingKind, HansardSection, HansardSitting,
+    HansardSubsection, House,
+};
 
 impl From<crate::mzalendo::archive::types::HansardListing> for HansardListing {
     fn from(l: crate::mzalendo::archive::types::HansardListing) -> Self {
@@ -131,33 +71,6 @@ impl From<crate::mzalendo::current::types::HansardListing> for HansardListing {
             },
         }
     }
-}
-
-/// The shape Bunge Hub consumes: sittings.raw_json, serialised by serde
-/// (snake_case keys) and deep-transformed to camelCase by the app's
-/// postgres.js `transform: postgres.camel` when read. The generated
-/// bindings are the camelCase form the app code operates on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[ts(rename_all = "camelCase")]
-pub struct HansardSitting {
-    pub house: House,
-    pub date: NaiveDate,
-    pub url: String,
-    pub session_type: String,
-    pub sections: Vec<HansardSection>,
-    /// Serialises as the source's base URL; not worth a TypeScript union.
-    #[ts(type = "string")]
-    pub source: DataSource,
-    pub day_of_week: Option<String>,
-    pub start_time: Option<NaiveTime>,
-    pub end_time: Option<NaiveTime>,
-    pub parliament_number: Option<String>,
-    pub session_number: Option<String>,
-    pub speaker_in_chair: Option<String>,
-    pub summary: Option<String>,
-    pub sentiment: Option<String>,
-    pub pdf_url: Option<String>,
 }
 
 impl HansardSitting {
@@ -216,15 +129,6 @@ impl HansardSitting {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[ts(rename_all = "camelCase")]
-pub struct HansardSection {
-    pub section_type: String,
-    pub subsections: Vec<HansardSubsection>,
-    pub contributions: Vec<Contribution>,
-}
-
 impl From<crate::mzalendo::archive::types::HansardSection> for HansardSection {
     fn from(s: crate::mzalendo::archive::types::HansardSection) -> Self {
         let section_type = match s.title {
@@ -261,14 +165,6 @@ impl From<crate::mzalendo::current::types::HansardSection> for HansardSection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[ts(rename_all = "camelCase")]
-pub struct HansardSubsection {
-    pub title: String,
-    pub contributions: Vec<Contribution>,
-}
-
 impl From<crate::mzalendo::current::types::HansardSubsection> for HansardSubsection {
     fn from(s: crate::mzalendo::current::types::HansardSubsection) -> Self {
         Self {
@@ -280,17 +176,6 @@ impl From<crate::mzalendo::current::types::HansardSubsection> for HansardSubsect
                 .collect(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[ts(rename_all = "camelCase")]
-pub struct Contribution {
-    pub speaker_name: String,
-    pub speaker_role: Option<String>,
-    pub speaker_url: Option<String>,
-    pub content: String,
-    pub procedural_notes: Vec<String>,
 }
 
 impl From<crate::mzalendo::archive::types::Contribution> for Contribution {

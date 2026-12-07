@@ -73,7 +73,7 @@ pub trait MemberSource: Source + Sync {
         &self,
         house: crate::types::House,
         parliament: &str,
-    ) -> Result<Vec<crate::mzalendo::unified::types::Member>, SourceError>;
+    ) -> Result<Vec<crate::types::Member>, SourceError>;
 }
 
 /// A bill as a listing of bills gives it.
@@ -123,7 +123,7 @@ impl MemberSource for crate::mzalendo::unified::HansardScraper {
         &self,
         house: crate::types::House,
         parliament: &str,
-    ) -> Result<Vec<crate::mzalendo::unified::types::Member>, SourceError> {
+    ) -> Result<Vec<crate::types::Member>, SourceError> {
         Ok(self.list_all_members(house, parliament).await?)
     }
 }

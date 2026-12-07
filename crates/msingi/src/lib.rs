@@ -12,12 +12,14 @@ pub use kenya_law::types::KenyaLawBill;
 pub use mzalendo::unified::scraper::{HansardScraper, ScraperError};
 pub use mzalendo::unified::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
-    BillTrackerPage, Contribution, DataSource, HansardListing, HansardListingKind, HansardSection,
-    HansardSitting, HansardSubsection, Member, MemberProfile, ParliamentaryActivity,
-    SittingListOptions, StandingEnd, VoteRecord,
+    BillTrackerPage, MemberProfile, ParliamentaryActivity, SittingListOptions, StandingEnd,
+    VoteRecord,
 };
 pub use parliament::types::{
     CommitteeDetail, CommitteeMember, CommitteeReport, CommitteeRole, ParliamentCommittee,
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
-pub use types::House;
+pub use types::{
+    Contribution, DataSource, HansardListing, HansardListingKind, HansardSection, HansardSitting,
+    HansardSubsection, House, Member,
+};

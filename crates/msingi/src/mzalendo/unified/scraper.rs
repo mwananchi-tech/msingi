@@ -11,9 +11,10 @@ use crate::{
 };
 
 use super::types::{
-    Bill, BillTrackerEntry, BillTrackerPage, DataSource, HansardListing, HansardSitting, Member,
-    MemberProfile, ParliamentaryActivity, SittingListOptions,
+    Bill, BillTrackerEntry, BillTrackerPage, MemberProfile, ParliamentaryActivity,
+    SittingListOptions,
 };
+use crate::types::{DataSource, HansardListing, HansardSitting, Member};
 
 fn current_cutoff() -> NaiveDate {
     NaiveDate::from_ymd_opt(2013, 3, 28).expect("valid date")

@@ -54,14 +54,7 @@ pub struct Contribution {
     pub procedural_notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Member {
-    pub name: String,
-    pub url: String,
-    pub house: House,
-    pub role: Option<String>,
-    pub constituency: Option<String>,
-}
+pub use crate::types::Member;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bill {

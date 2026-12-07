@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::mzalendo::unified::types::DataSource;
+use crate::types::DataSource;
 
 const ARCHIVE_BASE: &str = "https://info.mzalendo.com";
 const CURRENT_BASE: &str = "https://mzalendo.com";
