@@ -117,6 +117,11 @@ struct ParliamentTranscriptsCmd {
     #[arg(long)]
     end_date: Option<NaiveDate>,
 
+    /// Read again the sittings already taken from Parliament's PDF, after
+    /// a parser fix
+    #[arg(long)]
+    reparse: bool,
+
     /// Read and compare without writing
     #[arg(long)]
     dry_run: bool,
@@ -133,7 +138,7 @@ impl ParliamentTranscriptsCmd {
         });
         let mut failed = false;
         match pipeline
-            .ingest_parliament_transcripts(&scraper, &self.parliament)
+            .ingest_parliament_transcripts(&scraper, &self.parliament, self.reparse)
             .await
         {
             Ok(stats) => log::info!("parliament-transcripts: {stats}"),

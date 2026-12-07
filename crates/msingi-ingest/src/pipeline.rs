@@ -561,6 +561,7 @@ impl<S: DataStore> IngestPipeline<S> {
         &self,
         source: &T,
         parliament: &str,
+        reparse: bool,
     ) -> Result<ParliamentTranscriptStats>
     where
         T: msingi::source::TranscriptSource + ?Sized,
@@ -591,14 +592,36 @@ impl<S: DataStore> IngestPipeline<S> {
         };
         let mut stats = ParliamentTranscriptStats::default();
         for target in targets {
-            let held: HansardSitting = match serde_json::from_value(target.held) {
+            // Already read from Parliament's PDF: nothing to do, unless a
+            // parser fix asks for every PDF to be read again.
+            if target.from_parliament && !reparse {
+                stats.already += 1;
+                run.record_already_ingested();
+                continue;
+            }
+            let raw = match self.store.stored_sitting(target.sitting_id).await {
+                Ok(Some((_, raw))) => raw,
+                Ok(None) => {
+                    run.record_failure(
+                        &target.pdf_url,
+                        "read_stored",
+                        &"the sitting no longer holds a transcript",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    run.record_failure(&target.pdf_url, "read_stored", &error);
+                    continue;
+                }
+            };
+            let held: HansardSitting = match serde_json::from_value(raw) {
                 Ok(held) => held,
                 Err(error) => {
                     run.record_failure(&target.pdf_url, "parse_stored", &error);
                     continue;
                 }
             };
-            if held.source == DataSource::Parliament {
+            if held.source == DataSource::Parliament && !reparse {
                 stats.already += 1;
                 run.record_already_ingested();
                 continue;
@@ -818,7 +841,7 @@ impl<S: DataStore> IngestPipeline<S> {
                 }),
             )
             .await?;
-        let stored = match self.store.stored_sittings(start, end).await {
+        let stored = match self.store.stored_sitting_ids(start, end).await {
             Ok(stored) => stored,
             Err(error) => {
                 self.store
@@ -832,7 +855,23 @@ impl<S: DataStore> IngestPipeline<S> {
             ..Default::default()
         };
         let mut stats = IngestStats::default();
-        for (parliament, raw) in stored {
+        for sitting_id in stored {
+            let (parliament, raw) = match self.store.stored_sitting(sitting_id).await {
+                Ok(Some((Some(parliament), raw))) => (parliament, raw),
+                // Changed or removed since the ids were read.
+                Ok(Some((None, _))) | Ok(None) => {
+                    run.record_failure(
+                        &sitting_id.to_string(),
+                        "read_stored",
+                        &"the sitting no longer holds a transcript and parliament",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    run.record_failure(&sitting_id.to_string(), "read_stored", &error);
+                    continue;
+                }
+            };
             let url = raw
                 .get("url")
                 .and_then(|url| url.as_str())

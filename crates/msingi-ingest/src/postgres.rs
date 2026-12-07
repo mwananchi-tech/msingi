@@ -1584,9 +1584,14 @@ impl DataStore for PostgresStore {
         &self,
         parliament: &str,
     ) -> Result<Vec<ParliamentTranscriptTarget>> {
-        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        let parliament_source = serde_json::to_value(msingi::DataSource::Parliament)?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
             r#"
-            SELECT DISTINCT ON (s.id) s.id, ss.source_url, s.raw_json
+            SELECT DISTINCT ON (s.id) s.id, ss.source_url,
+                   coalesce(s.raw_json->>'source' = $3, false)
             FROM sitting_sources ss
             JOIN data_sources ds ON ds.id = ss.data_source_id
             JOIN sittings s ON s.id = ss.sitting_id
@@ -1597,15 +1602,18 @@ impl DataStore for PostgresStore {
         .persistent(false)
         .bind(PARLIAMENT_SOURCE_KEY)
         .bind(parliament)
+        .bind(&parliament_source)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(sitting_id, pdf_url, held)| ParliamentTranscriptTarget {
-                sitting_id,
-                pdf_url,
-                held,
-            })
+            .map(
+                |(sitting_id, pdf_url, from_parliament)| ParliamentTranscriptTarget {
+                    sitting_id,
+                    pdf_url,
+                    from_parliament,
+                },
+            )
             .collect())
     }
 
@@ -2095,16 +2103,16 @@ impl DataStore for PostgresStore {
         Ok(rows)
     }
 
-    async fn stored_sittings(
+    async fn stored_sitting_ids(
         &self,
         start: Option<NaiveDate>,
         end: Option<NaiveDate>,
-    ) -> Result<Vec<(String, serde_json::Value)>> {
-        let rows: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
+    ) -> Result<Vec<Uuid>> {
+        Ok(sqlx::query_scalar(
             r#"
-            SELECT parliament, raw_json
+            SELECT id
             FROM sittings
-            WHERE raw_json ? 'sections'
+            WHERE raw_json ? 'sections' AND parliament IS NOT NULL
               AND ($1::date IS NULL OR date >= $1)
               AND ($2::date IS NULL OR date <= $2)
             ORDER BY date, id
@@ -2114,11 +2122,20 @@ impl DataStore for PostgresStore {
         .bind(start)
         .bind(end)
         .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(parliament, raw)| Some((parliament?, raw)))
-            .collect())
+        .await?)
+    }
+
+    async fn stored_sitting(
+        &self,
+        sitting_id: Uuid,
+    ) -> Result<Option<(Option<String>, serde_json::Value)>> {
+        Ok(sqlx::query_as(
+            "SELECT parliament, raw_json FROM sittings WHERE id = $1 AND raw_json ? 'sections'",
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>> {
