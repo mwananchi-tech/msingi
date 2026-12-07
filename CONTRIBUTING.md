@@ -34,7 +34,7 @@ Then see the [ingest README](crates/msingi-ingest/README.md) and the `Makefile` 
 1. Branch from `main` with a short descriptive name (`fix/…`, `feat/…`, `docs/…`).
 2. Keep the change focused. One concern per PR is easier to review and to revert.
 3. Add or extend tests in kind:
-   - parser changes get a saved page in `crates/msingi/fixtures/` and a test against it, never a live request;
+   - parser changes get a saved page in `crates/msingi/fixtures/` (a plain text file, with no `.html` extension) and a test against it, never a live request;
    - pipeline accounting, reconciliation and source identity changes extend the unit tests in `pipeline.rs` and `store.rs`;
    - database behaviour goes in the `#[ignore]`d integration tests under `crates/msingi-ingest/tests/`.
 4. A new migration goes in `crates/msingi-ingest/migrations/`, must be idempotent, and must be added to the `MIGRATIONS` list in `postgres.rs`.
