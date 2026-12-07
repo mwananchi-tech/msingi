@@ -491,8 +491,12 @@ pub struct PendingSittingYoutube {
     /// landed but captions have not been fetched).
     pub needs_transcript: bool,
     /// The stored stream URL when a link already landed, used to fetch the
-    /// transcript without re-running the matcher.
+    /// transcript without confirming the link again.
     pub youtube_url: Option<String>,
+    /// The video Parliament's Hansard listing links for the sitting, kept by
+    /// `parliament-sources` when its title did not clearly name the sitting.
+    /// The candidate a missing link is confirmed from.
+    pub listed_youtube_url: Option<String>,
 }
 
 #[async_trait]
