@@ -610,7 +610,10 @@ impl<S: DataStore> IngestPipeline<S> {
                     continue;
                 }
             };
-            if sitting.house != held.house || sitting.date != held.date {
+            // A joint sitting held under one House (as mzalendo files it) is
+            // relabelled joint when Parliament's PDF says it is.
+            let house_agrees = sitting.house == held.house || sitting.house == msingi::House::Joint;
+            if !house_agrees || sitting.date != held.date {
                 let mismatch = format!(
                     "PDF records {} {}, the sitting is {} {}",
                     sitting.house, sitting.date, held.house, held.date

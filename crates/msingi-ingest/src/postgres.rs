@@ -96,6 +96,14 @@ type PendingYoutubeRow = (
     Option<String>,
 );
 
+/// One day's copies of a joint sitting, folded into `survivor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointSittingMerge {
+    pub date: NaiveDate,
+    pub survivor: Uuid,
+    pub duplicates: Vec<Uuid>,
+}
+
 /// id, house, date, session_type, pdf_url, youtube_url
 type HeldSittingRow = (
     Uuid,
@@ -183,6 +191,7 @@ const MIGRATIONS: &str = concat!(
 const UPDATE_SITTING_SQL: &str = r#"
     UPDATE sittings SET
         source    = COALESCE($7, source),
+        house     = COALESCE($8, house),
         summary   = COALESCE($1, summary),
         sentiment = COALESCE($2, sentiment),
         pdf_url   = COALESCE($3, pdf_url),
@@ -444,6 +453,103 @@ impl PostgresStore {
         Ok(result.rows_affected())
     }
 
+    /// Fold every copy of a joint sitting into one sitting per day (#174).
+    ///
+    /// mzalendo publishes a joint sitting of both Houses under each House,
+    /// sometimes twice, so one joint sitting is held as several rows. A row
+    /// is a joint sitting when it is labelled one, or its transcript opens
+    /// with "JOINT SITTING OF THE NATIONAL ASSEMBLY AND THE SENATE". For each
+    /// day, the row Parliament's PDF is attached to survives (else the
+    /// National Assembly's, else the first): it takes the other rows'
+    /// sources, so their URLs still resolve to it, and any video or captions
+    /// it lacks; it is labelled joint; and the other rows are deleted with
+    /// their derived rows, which only repeat the survivor's.
+    pub async fn merge_joint_sittings(&self, dry_run: bool) -> Result<Vec<JointSittingMerge>> {
+        let days: Vec<(NaiveDate, Vec<Uuid>)> = sqlx::query_as(
+            r#"
+            SELECT s.date,
+                   array_agg(s.id ORDER BY
+                       EXISTS (SELECT 1 FROM sitting_sources ss
+                               JOIN data_sources ds ON ds.id = ss.data_source_id
+                               WHERE ss.sitting_id = s.id AND ds.source_key = $1) DESC,
+                       (s.house = 'National Assembly') DESC,
+                       s.id)
+            FROM sittings s
+            WHERE s.house = 'Joint Sitting'
+               OR (s.raw_json->'sections'->0)::text
+                  ILIKE '%JOINT SITTING OF THE NATIONAL ASSEMBLY AND THE SENATE%'
+            GROUP BY s.date
+            ORDER BY s.date
+            "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut merges = Vec::with_capacity(days.len());
+        for (date, ids) in days {
+            let Some((&survivor, duplicates)) = ids.split_first() else {
+                continue;
+            };
+            let merge = JointSittingMerge {
+                date,
+                survivor,
+                duplicates: duplicates.to_vec(),
+            };
+            if !dry_run {
+                let mut tx = self.pool.begin().await?;
+                sqlx::query(
+                    r#"
+                    UPDATE sittings sv SET
+                        youtube_url = COALESCE(sv.youtube_url,
+                            (SELECT d.youtube_url FROM sittings d
+                             WHERE d.id = ANY($2) AND d.youtube_url IS NOT NULL
+                             ORDER BY d.id LIMIT 1)),
+                        youtube_transcript = COALESCE(sv.youtube_transcript,
+                            (SELECT d.youtube_transcript FROM sittings d
+                             WHERE d.id = ANY($2) AND d.youtube_transcript IS NOT NULL
+                             ORDER BY d.id LIMIT 1))
+                    WHERE sv.id = $1
+                    "#,
+                )
+                .persistent(false)
+                .bind(survivor)
+                .bind(duplicates)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE sitting_sources SET sitting_id = $1 WHERE sitting_id = ANY($2)",
+                )
+                .persistent(false)
+                .bind(survivor)
+                .bind(duplicates)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DELETE FROM sittings WHERE id = ANY($1)")
+                    .persistent(false)
+                    .bind(duplicates)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    r#"
+                    UPDATE sittings SET
+                        house = 'Joint Sitting',
+                        raw_json = jsonb_set(raw_json, '{house}', '"joint"')
+                    WHERE id = $1
+                    "#,
+                )
+                .persistent(false)
+                .bind(survivor)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+            merges.push(merge);
+        }
+        Ok(merges)
+    }
+
     /// Every bill, as the Kenya Law matcher sees it.
     pub async fn held_bills(&self) -> Result<Vec<HeldBill>> {
         let rows: Vec<HeldBillRow> = sqlx::query_as(
@@ -556,6 +662,7 @@ impl PostgresStore {
                 let house = match house.as_str() {
                     "National Assembly" => House::NationalAssembly,
                     "Senate" => House::Senate,
+                    "Joint Sitting" => House::Joint,
                     _ => return None,
                 };
                 Some(HeldSitting {
@@ -681,7 +788,26 @@ impl PostgresStore {
             .await?;
         }
 
-        let (sitting_id, sitting_source_id) = if let Some((sitting_id, source_id)) = resolved {
+        // A joint sitting of both Houses is one sitting, whichever House's
+        // listing or which source it arrives from: a new source of it
+        // attaches to the joint sitting already held for that day.
+        let held_joint: Option<Uuid> = if resolved.is_none() && sitting.house == House::Joint {
+            sqlx::query_scalar(
+                "SELECT id FROM sittings WHERE house = $1 AND date = $2 ORDER BY id LIMIT 1",
+            )
+            .persistent(false)
+            .bind(&house)
+            .bind(sitting.date)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        };
+
+        let existing = resolved
+            .map(|(sitting_id, source_id)| (sitting_id, Some(source_id)))
+            .or(held_joint.map(|sitting_id| (sitting_id, None)));
+        let (sitting_id, sitting_source_id) = if let Some((sitting_id, source_id)) = existing {
             sqlx::query(UPDATE_SITTING_SQL)
                 .persistent(false)
                 .bind(sitting.summary.as_deref())
@@ -691,9 +817,10 @@ impl PostgresStore {
                 .bind(parliament)
                 .bind(sitting_id)
                 .bind(&source)
+                .bind(&house)
                 .execute(&mut **tx)
                 .await?;
-            (sitting_id, Some(source_id))
+            (sitting_id, source_id)
         } else {
             let (sitting_id,): (Uuid,) = sqlx::query_as(INSERT_SITTING_SQL)
                 .persistent(false)
@@ -1494,6 +1621,7 @@ impl DataStore for PostgresStore {
                 source = $2,
                 pdf_url = $3,
                 raw_json = $4,
+                house = $5,
                 -- The words did not change, so a summary that matched the
                 -- old transcript matches this one.
                 generated_summary_input_hash = CASE
@@ -1509,6 +1637,7 @@ impl DataStore for PostgresStore {
         .bind(sitting.source.to_string())
         .bind(sitting.pdf_url.as_deref())
         .bind(&raw_json)
+        .bind(sitting.house.to_string())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2855,7 +2984,8 @@ impl DataStore for PostgresStore {
                             THEN $3 ELSE $2 END AS min_score
                 FROM speakers sp
                 JOIN speaker_houses sh ON sh.speaker_id = sp.id
-                JOIN members m ON m.house = sh.house
+                -- A joint sitting's speakers are members of either House.
+                JOIN members m ON (m.house = sh.house OR sh.house = 'Joint Sitting')
                               AND m.parliament = sh.parliament
                               AND ($1::TEXT IS NULL OR m.parliament = $1)
             ), ranked AS (

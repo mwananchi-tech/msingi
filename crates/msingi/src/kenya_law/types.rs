@@ -36,6 +36,9 @@ impl KenyaLawBill {
         let house = match self.house {
             House::NationalAssembly => "National Assembly",
             House::Senate => "Senate",
+            // Bills are published by one House; Kenya Law's links never
+            // name a joint sitting.
+            House::Joint => return None,
         };
         self.number
             .map(|number| format!("{house} Bill No. {number} of {}", self.year))

@@ -208,7 +208,11 @@ impl ParliamentScraper {
                 current: current.to_string(),
             });
         }
-        let url = format!("{}{}", self.base_url, menu_path(house));
+        // A joint sitting of both Houses has no committees of its own.
+        let Some(path) = menu_path(house) else {
+            return Ok(Vec::new());
+        };
+        let url = format!("{}{}", self.base_url, path);
         log::info!("Fetching Parliament committee menu: {url}");
         let committees = parse_committee_menu(&self.get_page(&url).await?, house, parliament);
         if committees.is_empty() {
@@ -326,9 +330,12 @@ impl ParliamentScraper {
     }
 }
 
+/// A House's Hansard listing. Each House lists the joint sittings on its own
+/// listing, so a joint sitting has none of its own; asking for one reads the
+/// National Assembly's.
 fn listing_path(house: House) -> &'static str {
     match house {
-        House::NationalAssembly => "/the-national-assembly/house-business/hansard",
+        House::NationalAssembly | House::Joint => "/the-national-assembly/house-business/hansard",
         House::Senate => "/the-senate/Hansard",
     }
 }

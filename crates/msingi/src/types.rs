@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 #[derive(Debug, thiserror::Error)]
-#[error("Invalid house '{0}'. Accepted values: 'senate', 'national_assembly', 'na'")]
+#[error("Invalid house '{0}'. Accepted values: 'senate', 'national_assembly', 'na', 'joint'")]
 pub struct HouseParseError(String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -17,6 +17,10 @@ pub struct HouseParseError(String);
 pub enum House {
     Senate,
     NationalAssembly,
+    /// A joint sitting of the National Assembly and the Senate, such as the
+    /// President's State of the Nation address. One record covers both
+    /// Houses, and its speakers are members of either.
+    Joint,
 }
 
 impl House {
@@ -24,6 +28,7 @@ impl House {
         match self {
             House::Senate => "senate",
             House::NationalAssembly => "national-assembly",
+            House::Joint => "joint",
         }
     }
 }
@@ -35,6 +40,7 @@ impl FromStr for House {
         match s {
             "senate" => Ok(House::Senate),
             "national_assembly" | "na" => Ok(House::NationalAssembly),
+            "joint" => Ok(House::Joint),
             _ => Err(HouseParseError(s.to_string())),
         }
     }
@@ -45,6 +51,7 @@ impl Display for House {
         match self {
             House::Senate => write!(f, "Senate"),
             House::NationalAssembly => write!(f, "National Assembly"),
+            House::Joint => write!(f, "Joint Sitting"),
         }
     }
 }

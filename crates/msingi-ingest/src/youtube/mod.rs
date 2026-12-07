@@ -38,6 +38,7 @@ impl SittingKey {
         let house = match house {
             "National Assembly" => "National Assembly",
             "Senate" => "Senate",
+            "Joint Sitting" => "Joint Sitting",
             _ => return None,
         };
         let session_type = session_type.split('·').next().unwrap_or_default().trim();

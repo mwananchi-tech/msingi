@@ -507,10 +507,20 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
     let mut attached_before = store.parliament_pdf_sittings().await?;
     let mut by_day: HashMap<(House, NaiveDate), Vec<&HeldSitting>> = HashMap::new();
     for sitting in &held {
-        by_day
-            .entry((sitting.house, sitting.date))
-            .or_default()
-            .push(sitting);
+        // Each House lists a joint sitting of both on its own listing, and a
+        // joint cover names neither: a joint sitting is a candidate under
+        // either House, and under Joint.
+        let houses: &[House] = if sitting.house == House::Joint {
+            &[House::Joint, House::NationalAssembly, House::Senate]
+        } else {
+            std::slice::from_ref(&sitting.house)
+        };
+        for house in houses {
+            by_day
+                .entry((*house, sitting.date))
+                .or_default()
+                .push(sitting);
+        }
     }
 
     let mut videos: HashMap<Uuid, Option<String>> =
@@ -560,7 +570,25 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
             continue;
         }
 
-        let day = |house, date| by_day.get(&(house, date)).cloned().unwrap_or_default();
+        let day = |house: House, date| -> Vec<&HeldSitting> {
+            // A joint cover could be any sitting held that day until its
+            // copies are merged into one joint sitting: look at every House,
+            // so several copies come out ambiguous rather than unmatched.
+            let houses: &[House] = if house == House::Joint {
+                &[House::Joint, House::NationalAssembly, House::Senate]
+            } else {
+                std::slice::from_ref(&house)
+            };
+            let mut found: Vec<&HeldSitting> = Vec::new();
+            for house in houses {
+                for sitting in by_day.get(&(*house, date)).into_iter().flatten() {
+                    if !found.iter().any(|seen| seen.id == sitting.id) {
+                        found.push(sitting);
+                    }
+                }
+            }
+            found
+        };
         let session = listing
             .session_type
             .as_deref()
@@ -586,7 +614,9 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                     continue;
                 }
             };
-            if (cover.house, cover.date) != (listing.house, listing.date) {
+            if cover.date != listing.date
+                || (cover.house != listing.house && cover.house != House::Joint)
+            {
                 report.cover_dates_differ.push(
                     ReportRow::new(listing)
                         .with_detail(format!("first page: {} {}", cover.house, cover.date)),
