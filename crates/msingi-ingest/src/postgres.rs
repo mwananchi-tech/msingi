@@ -1584,29 +1584,46 @@ impl DataStore for PostgresStore {
         &self,
         parliament: &str,
     ) -> Result<Vec<ParliamentTranscriptTarget>> {
-        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-            r#"
-            SELECT DISTINCT ON (s.id) s.id, ss.source_url, s.raw_json
-            FROM sitting_sources ss
-            JOIN data_sources ds ON ds.id = ss.data_source_id
-            JOIN sittings s ON s.id = ss.sitting_id
-            WHERE ds.source_key = $1 AND s.parliament = $2 AND s.raw_json ? 'sections'
-            ORDER BY s.id, ss.last_seen_at DESC
-            "#,
-        )
-        .persistent(false)
-        .bind(PARLIAMENT_SOURCE_KEY)
-        .bind(parliament)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(sitting_id, pdf_url, held)| ParliamentTranscriptTarget {
-                sitting_id,
-                pdf_url,
-                held,
-            })
-            .collect())
+        // Every held transcript is several hundred megabytes together: read
+        // them a page at a time, as one result that size gets cut off by the
+        // connection pooler ("expected to read … bytes, got … at EOF").
+        const PAGE: i64 = 50;
+        let mut targets = Vec::new();
+        let mut after: Option<Uuid> = None;
+        loop {
+            let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+                r#"
+                SELECT DISTINCT ON (s.id) s.id, ss.source_url, s.raw_json
+                FROM sitting_sources ss
+                JOIN data_sources ds ON ds.id = ss.data_source_id
+                JOIN sittings s ON s.id = ss.sitting_id
+                WHERE ds.source_key = $1 AND s.parliament = $2 AND s.raw_json ? 'sections'
+                  AND ($3::UUID IS NULL OR s.id > $3)
+                ORDER BY s.id, ss.last_seen_at DESC
+                LIMIT $4
+                "#,
+            )
+            .persistent(false)
+            .bind(PARLIAMENT_SOURCE_KEY)
+            .bind(parliament)
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let last_page = (rows.len() as i64) < PAGE;
+            after = rows.last().map(|(sitting_id, _, _)| *sitting_id);
+            targets.extend(rows.into_iter().map(|(sitting_id, pdf_url, held)| {
+                ParliamentTranscriptTarget {
+                    sitting_id,
+                    pdf_url,
+                    held,
+                }
+            }));
+            if last_page {
+                break;
+            }
+        }
+        Ok(targets)
     }
 
     async fn record_parliament_transcript(
@@ -2100,25 +2117,43 @@ impl DataStore for PostgresStore {
         start: Option<NaiveDate>,
         end: Option<NaiveDate>,
     ) -> Result<Vec<(String, serde_json::Value)>> {
-        let rows: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
-            r#"
-            SELECT parliament, raw_json
-            FROM sittings
-            WHERE raw_json ? 'sections'
-              AND ($1::date IS NULL OR date >= $1)
-              AND ($2::date IS NULL OR date <= $2)
-            ORDER BY date, id
-            "#,
-        )
-        .persistent(false)
-        .bind(start)
-        .bind(end)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(parliament, raw)| Some((parliament?, raw)))
-            .collect())
+        // A page at a time, like parliament_transcript_targets: all stored
+        // transcripts in one result get cut off by the connection pooler.
+        const PAGE: i64 = 50;
+        let mut sittings = Vec::new();
+        let mut after: Option<(NaiveDate, Uuid)> = None;
+        loop {
+            let rows: Vec<(NaiveDate, Uuid, Option<String>, serde_json::Value)> = sqlx::query_as(
+                r#"
+                SELECT date, id, parliament, raw_json
+                FROM sittings
+                WHERE raw_json ? 'sections'
+                  AND ($1::date IS NULL OR date >= $1)
+                  AND ($2::date IS NULL OR date <= $2)
+                  AND ($3::date IS NULL OR (date, id) > ($3, $4))
+                ORDER BY date, id
+                LIMIT $5
+                "#,
+            )
+            .persistent(false)
+            .bind(start)
+            .bind(end)
+            .bind(after.map(|(date, _)| date))
+            .bind(after.map(|(_, id)| id))
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let last_page = (rows.len() as i64) < PAGE;
+            after = rows.last().map(|(date, id, _, _)| (*date, *id));
+            sittings.extend(
+                rows.into_iter()
+                    .filter_map(|(_, _, parliament, raw)| Some((parliament?, raw))),
+            );
+            if last_page {
+                break;
+            }
+        }
+        Ok(sittings)
     }
 
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>> {
