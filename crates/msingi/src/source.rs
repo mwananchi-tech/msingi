@@ -23,7 +23,10 @@ pub enum SourceError {
 
 /// A source of data, named for logs and run records.
 pub trait Source {
-    /// The `data_sources` key its records are kept under.
+    /// A key naming the scraper. For Parliament and Kenya Law it is also the
+    /// `data_sources` key their records are kept under. mzalendo's scraper
+    /// covers two sites, so its records go under `mzalendo-current` or
+    /// `mzalendo-archive` by the site that served them.
     fn key(&self) -> &'static str;
     /// A name for people.
     fn name(&self) -> &'static str;
@@ -107,7 +110,7 @@ fn house_from_number(number: &str) -> Option<crate::types::House> {
 
 impl Source for crate::mzalendo::unified::HansardScraper {
     fn key(&self) -> &'static str {
-        "mzalendo-current"
+        "mzalendo-unified"
     }
     fn name(&self) -> &'static str {
         "Mzalendo"
@@ -235,7 +238,7 @@ mod tests {
         let kenya_law = crate::kenya_law::KenyaLawScraper::new().unwrap();
         let sources: [&dyn Source; 3] = [&mzalendo, &parliament, &kenya_law];
         let keys: Vec<&str> = sources.iter().map(|source| source.key()).collect();
-        assert_eq!(keys, ["mzalendo-current", "parliament-go-ke", "kenya-law"]);
+        assert_eq!(keys, ["mzalendo-unified", "parliament-go-ke", "kenya-law"]);
     }
 
     #[test]
