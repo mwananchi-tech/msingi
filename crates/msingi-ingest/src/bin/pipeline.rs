@@ -1,7 +1,7 @@
 use chrono::{NaiveDate, Timelike};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future;
-use msingi::HansardScraper;
+use msingi::MzalendoHansardScraper;
 use msingi_ingest::{
     DataStore, IngestPipeline,
     enricher::{
@@ -1726,7 +1726,7 @@ async fn main() {
         process::exit(1);
     });
 
-    let scraper = HansardScraper::new().unwrap_or_else(|e| {
+    let scraper = MzalendoHansardScraper::new().unwrap_or_else(|e| {
         log::error!("Failed to create scraper: {e}");
         process::exit(1);
     });

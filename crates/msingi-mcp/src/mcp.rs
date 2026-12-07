@@ -1,4 +1,4 @@
-use msingi::{HansardScraper, House, SittingListOptions};
+use msingi::{House, MzalendoHansardScraper, SittingListOptions};
 use rmcp::{
     ServerHandler,
     handler::server::{tool::ToolRouter, wrapper::Parameters},
@@ -12,7 +12,7 @@ use chrono::NaiveDate;
 
 #[derive(Debug, Clone)]
 pub struct McpServer {
-    scraper: HansardScraper,
+    scraper: MzalendoHansardScraper,
     tool_router: ToolRouter<Self>,
 }
 
@@ -20,7 +20,7 @@ pub struct McpServer {
 impl McpServer {
     pub fn new() -> Result<Self, anyhow::Error> {
         Ok(Self {
-            scraper: HansardScraper::new()?,
+            scraper: MzalendoHansardScraper::new()?,
             tool_router: Self::tool_router(),
         })
     }

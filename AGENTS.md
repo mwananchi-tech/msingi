@@ -14,7 +14,7 @@ crates/
     src/mzalendo/    mzalendo.com, one module per site:
       archive/         Old site: info.mzalendo.com (pre-2013-03-28), HTML parsing
       current/         Current site: mzalendo.com — listings, members, bill tracker
-      unified/         HansardScraper: mzalendo's facade, routing archive/current + merged queries
+      unified/         MzalendoHansardScraper: mzalendo's facade, routing archive/current + merged queries
     src/parliament/  Parliament's own sites: Hansard listings, DSpace repositories, committees
       parser/          listing.rs, repository.rs, committees.rs (one parser per kind of page)
     src/kenya_law/   kenyalaw.org: the bill listing
@@ -39,7 +39,7 @@ monitoring/          Prometheus + Grafana provisioning (make metrics-up)
 Each source is its own module with its own scraper; never reach one source through another's.
 
 - **One module per source**, laid out the same way: `mod.rs` (what the source is, its base URL, its public re-exports), `scraper.rs` (HTTP only: requests, pacing, retries, the `ScraperError` type), `parser.rs` (turning pages into types, no network; a `parser/` directory with one file per kind of page when there are several), and `types.rs` (what the parser returns).
-- **Public scraper per source**: `msingi::HansardScraper` (mzalendo), `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. `HansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
+- **Public scraper per source**: `msingi::MzalendoHansardScraper` (mzalendo), `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. `MzalendoHansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
 - **Traits for capabilities** live in `msingi::source`. Each source implements them in its own `mod.rs`, next to its scraper (`impl CommitteeSource for ParliamentScraper` sits in `parliament/mod.rs`), so which traits a source offers reads off its module. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
 - **Fixtures** live under `crates/msingi/fixtures/<source>/` and are what the parser tests read.
 - **Scope to what exists.** Prod holds 13th-Parliament data. Parliament's committees exist only for the sitting Parliament, so `fetch_committees` refuses any other.

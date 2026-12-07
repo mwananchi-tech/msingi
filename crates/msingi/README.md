@@ -9,9 +9,9 @@ Current Hansard PDFs are classified and extracted in-process with the pure-Rust 
 ## Usage
 
 ```rust
-use msingi::{HansardScraper, House, SittingListOptions};
+use msingi::{House, MzalendoHansardScraper, SittingListOptions};
 
-let scraper = HansardScraper::new()?;
+let scraper = MzalendoHansardScraper::new()?;
 
 // List recent sittings (current source, page 1)
 let listings = scraper.list_sittings(SittingListOptions::default()).await?;

@@ -15,7 +15,7 @@ Every pipeline invocation, including `--dry-run`:
 
 1. Connects to PostgreSQL (`--database-url` or `DATABASE_URL`).
 2. Applies **all** migrations via `store.migrate()`. Migrations are a single concatenated script (`MIGRATIONS` in `postgres.rs`) executed with `sqlx::raw_sql` on every startup, so each file must be idempotent (`IF NOT EXISTS`, `ON CONFLICT`).
-3. Builds a `HansardScraper` (one client for the archive site, one for the current site).
+3. Builds a `MzalendoHansardScraper` (one client for the archive site, one for the current site).
 
 ## Source routing and identity
 
@@ -30,7 +30,7 @@ Mzalendo's two site generations, and Parliament's own site:
 
 Parliament's listings are paged Drupal tables, one per House, filtered by `field_parliament_value` (`2013` for the 11th Parliament, `2017` to `2021` for the 12th, `2022` for the 13th). The scraper reads only the main table, since every page repeats a sidebar of the latest documents, and sends at most one request a second. Each PDF's sitting date and session come from its hand-typed file name, so they are a hint until the PDF's cover page confirms them. Rows that are not Hansards, have no readable date, or re-upload a file already listed come back in `skipped`.
 
-Parliament also keeps every Hansard in two DSpace 7 repositories, `hansardna.parliament.go.ke` (National Assembly, 1995 onward, 7th to 13th Parliament) and `hansardsn.parliament.go.ke` (Senate, 2013 onward). `HansardScraper::list_repository_hansards` pages through a House's repository oldest first, forty reports a request (halved down to five when the server is slow) with each report's PDF and collection embedded, a second apart (#135). The sitting date is the record's `dc.date.issued` unless it contradicts the weekday in the title, in which case the title's date is used. The session comes from the title, and the parliament from the record's collection ("7th Parliament"), or from the sitting date for the special collections such as state openings. Reports come back as the same `ParliamentHansardListing` the listing scraper returns, so they can be matched the same way. Nothing reads them into sittings yet.
+Parliament also keeps every Hansard in two DSpace 7 repositories, `hansardna.parliament.go.ke` (National Assembly, 1995 onward, 7th to 13th Parliament) and `hansardsn.parliament.go.ke` (Senate, 2013 onward). `ParliamentScraper::fetch_repository_hansards` pages through a House's repository oldest first, forty reports a request (halved down to five when the server is slow) with each report's PDF and collection embedded, a second apart (#135). The sitting date is the record's `dc.date.issued` unless it contradicts the weekday in the title, in which case the title's date is used. The session comes from the title, and the parliament from the record's collection ("7th Parliament"), or from the sitting date for the special collections such as state openings. Reports come back as the same `ParliamentHansardListing` the listing scraper returns, so they can be matched the same way. Nothing reads them into sittings yet.
 
 ### Attaching Parliament's PDFs (`parliament-sources`)
 

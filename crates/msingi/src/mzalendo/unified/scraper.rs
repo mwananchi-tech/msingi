@@ -72,12 +72,12 @@ pub enum ScraperError {
 }
 
 #[derive(Debug, Clone)]
-pub struct HansardScraper {
+pub struct MzalendoHansardScraper {
     archive: ArchiveScraper,
     current: CurrentScraper,
 }
 
-impl HansardScraper {
+impl MzalendoHansardScraper {
     pub fn new() -> Result<Self, ScraperError> {
         Ok(Self {
             archive: ArchiveScraper::new()?,

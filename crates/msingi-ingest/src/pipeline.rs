@@ -3,7 +3,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use msingi::{
-    DataSource, HansardListing, HansardListingKind, HansardScraper, HansardSitting,
+    DataSource, HansardListing, HansardListingKind, HansardSitting, MzalendoHansardScraper,
     SittingListOptions,
 };
 
@@ -27,7 +27,7 @@ use crate::{
 /// attached with [`IngestPipeline::with_embedder`]; if none is provided the
 /// embedding step is silently skipped.
 pub struct IngestPipeline<S: DataStore> {
-    scraper: HansardScraper,
+    scraper: MzalendoHansardScraper,
     store: S,
     embedder: Option<Arc<dyn Embedder>>,
     pub summarizer: Option<Arc<dyn Summarizer>>,
@@ -37,7 +37,7 @@ pub struct IngestPipeline<S: DataStore> {
 }
 
 impl<S: DataStore> IngestPipeline<S> {
-    pub fn new(scraper: HansardScraper, store: S) -> Self {
+    pub fn new(scraper: MzalendoHansardScraper, store: S) -> Self {
         Self {
             scraper,
             store,

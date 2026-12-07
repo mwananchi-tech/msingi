@@ -4,10 +4,10 @@
 //!   2013-03-28.
 //! - `current`: mzalendo.com, for sittings since, members, profiles and the
 //!   bill tracker, with in-process PDF extraction.
-//! - `unified`: the `HansardScraper` facade that routes between the two and
+//! - `unified`: the `MzalendoHansardScraper` facade that routes between the two and
 //!   merges their results.
 //!
-//! `HansardScraper` implements the source traits for transcripts, members and
+//! `MzalendoHansardScraper` implements the source traits for transcripts, members and
 //! the bill tracker.
 
 pub(crate) mod archive;
@@ -20,7 +20,7 @@ use crate::source::{
     BillListSource, ListedBill, MemberSource, Source, SourceError, TranscriptSource,
 };
 
-impl Source for unified::HansardScraper {
+impl Source for unified::MzalendoHansardScraper {
     fn key(&self) -> &'static str {
         "mzalendo-unified"
     }
@@ -30,14 +30,14 @@ impl Source for unified::HansardScraper {
 }
 
 #[async_trait]
-impl TranscriptSource for unified::HansardScraper {
+impl TranscriptSource for unified::MzalendoHansardScraper {
     async fn transcript(&self, url: &str) -> Result<crate::types::HansardSitting, SourceError> {
         Ok(self.get_sitting(url).await?)
     }
 }
 
 #[async_trait]
-impl MemberSource for unified::HansardScraper {
+impl MemberSource for unified::MzalendoHansardScraper {
     async fn members(
         &self,
         house: crate::types::House,
@@ -59,7 +59,7 @@ fn house_from_number(number: &str) -> Option<crate::types::House> {
 }
 
 #[async_trait]
-impl BillListSource for unified::HansardScraper {
+impl BillListSource for unified::MzalendoHansardScraper {
     /// Every bill on mzalendo's bill tracker, page by page.
     async fn listed_bills(&self) -> Result<Vec<ListedBill>, SourceError> {
         const MAX_PAGES: u32 = 200;

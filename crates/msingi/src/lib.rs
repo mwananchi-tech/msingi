@@ -9,7 +9,7 @@ pub mod types;
 
 pub use hansard_pdf::HansardPdfCover;
 pub use kenya_law::types::KenyaLawBill;
-pub use mzalendo::unified::scraper::{HansardScraper, ScraperError};
+pub use mzalendo::unified::scraper::{MzalendoHansardScraper, ScraperError};
 pub use mzalendo::unified::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
     BillTrackerPage, MemberProfile, ParliamentaryActivity, SittingListOptions, StandingEnd,

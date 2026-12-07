@@ -1,6 +1,6 @@
 //! What each source offers, as traits.
 //!
-//! Every source has its own scraper: mzalendo's [`crate::mzalendo::unified::HansardScraper`],
+//! Every source has its own scraper: mzalendo's [`crate::mzalendo::unified::MzalendoHansardScraper`],
 //! Parliament's [`crate::parliament::ParliamentScraper`] and Kenya Law's [`crate::kenya_law::KenyaLawScraper`].
 //! Each implements the traits for the data it has, in its own module, and
 //! returns the shared types, so ingest code can take "anything that lists
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn each_scraper_names_its_source() {
-        let mzalendo = crate::mzalendo::unified::HansardScraper::new().unwrap();
+        let mzalendo = crate::mzalendo::unified::MzalendoHansardScraper::new().unwrap();
         let parliament = crate::parliament::ParliamentScraper::new().unwrap();
         let kenya_law = crate::kenya_law::KenyaLawScraper::new().unwrap();
         let sources: [&dyn Source; 3] = [&mzalendo, &parliament, &kenya_law];
