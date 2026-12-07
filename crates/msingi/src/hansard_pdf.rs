@@ -1,12 +1,30 @@
+//! Parliament of Kenya's Hansard PDFs: text extraction, the cover page, and
+//! the transcript. Parliament publishes these; mzalendo re-hosts the same
+//! files, so both sources read them with this module.
+
 use std::sync::LazyLock;
 
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use pdf_inspector::{MarkdownOptions, PdfOptions, process_pdf_mem_with_options};
 use regex::Regex;
 
-use super::types::{
-    Contribution, HansardPdfCover, HansardSection, HansardSitting, HansardSubsection, House,
+use serde::{Deserialize, Serialize};
+
+// The transcript types are still mzalendo's current-site shapes, which the
+// unified types convert from. Shared transcript types come with #132.
+use crate::mzalendo::current::types::{
+    Contribution, HansardSection, HansardSitting, HansardSubsection, House,
 };
+
+/// What a Hansard PDF's first page says about its sitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HansardPdfCover {
+    pub house: House,
+    pub date: NaiveDate,
+    /// When the House met ("The House met at 2.30 p.m."), if printed.
+    pub start_time: Option<NaiveTime>,
+}
 
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(

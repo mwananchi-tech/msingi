@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use msingi::parliament::ParliamentScraper;
+use msingi::source::CommitteeSource;
 use msingi::{CommitteeDetail, House, ParliamentCommittee};
 use serde::Serialize;
 use uuid::Uuid;
@@ -253,8 +253,8 @@ impl CommitteesReport {
 /// the name allows) and their reports. Only the sitting Parliament has
 /// committees on parliament.go.ke, so that is the only one read. A dry run
 /// reads and matches but writes only the run record.
-pub async fn sync_committees(
-    scraper: &ParliamentScraper,
+pub async fn sync_committees<S: CommitteeSource + ?Sized>(
+    scraper: &S,
     store: &PostgresStore,
     dry_run: bool,
 ) -> Result<CommitteesReport> {
@@ -288,8 +288,8 @@ pub async fn sync_committees(
     result
 }
 
-async fn sync(
-    scraper: &ParliamentScraper,
+async fn sync<S: CommitteeSource + ?Sized>(
+    scraper: &S,
     store: &PostgresStore,
     parliament: &str,
     dry_run: bool,
@@ -298,7 +298,7 @@ async fn sync(
     let matcher = MemberMatcher::new(&store.house_members(parliament).await?);
     let mut report = CommitteesReport::default();
     for house in [House::NationalAssembly, House::Senate] {
-        let committees = match scraper.fetch_committees(house, parliament).await {
+        let committees = match scraper.committees(house, parliament).await {
             Ok(committees) => committees,
             Err(error) => {
                 report
@@ -312,7 +312,7 @@ async fn sync(
         let mut complete = true;
         for committee in &committees {
             tokio::time::sleep(PAGE_INTERVAL).await;
-            let detail = match scraper.fetch_committee(committee).await {
+            let detail = match scraper.committee(committee).await {
                 Ok(detail) => detail,
                 Err(error) => {
                     report.failed.push(format!("{}: {error}", committee.url));

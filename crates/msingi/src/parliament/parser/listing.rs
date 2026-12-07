@@ -54,7 +54,7 @@ static REUPLOAD_SUFFIX: LazyLock<Regex> =
 
 /// A row of the main listing table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ListingRow {
+pub(in crate::parliament) struct ListingRow {
     pub pdf_url: String,
     pub youtube_url: Option<String>,
 }
@@ -64,7 +64,7 @@ pub(super) struct ListingRow {
 /// Every page also carries a sidebar of the latest order papers and
 /// Hansards (the Senate's shows the National Assembly's). Those sit inside
 /// a quicktabs block and are left out.
-pub(super) fn parse_listing_rows(html: &str) -> Vec<ListingRow> {
+pub(in crate::parliament) fn parse_listing_rows(html: &str) -> Vec<ListingRow> {
     let document = Html::parse_document(html);
     document
         .select(&PDF_CELL)
@@ -96,7 +96,7 @@ fn in_sidebar(link: ElementRef) -> bool {
 }
 
 /// Whether the pager links a next page.
-pub(super) fn has_next_page(html: &str) -> bool {
+pub(in crate::parliament) fn has_next_page(html: &str) -> bool {
     Html::parse_document(html)
         .select(&NEXT_PAGE)
         .next()
@@ -105,7 +105,7 @@ pub(super) fn has_next_page(html: &str) -> bool {
 
 /// What a Hansard PDF's file name says about its sitting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FileName {
+pub(in crate::parliament) enum FileName {
     Hansard {
         /// The decoded file name without `.pdf`.
         name: String,
@@ -135,7 +135,7 @@ pub(super) enum FileName {
 /// - `Hansard_Report_-_Wednesday__7th_October_2015A.pdf`
 /// - `Wednesday April 24 2013 PM.pdf`
 /// - `Hansard National Assembly 28.03.2013A.pdf`
-pub(super) fn parse_file_name(pdf_url: &str) -> FileName {
+pub(in crate::parliament) fn parse_file_name(pdf_url: &str) -> FileName {
     let raw = pdf_url
         .split(['?', '#'])
         .next()
@@ -175,7 +175,10 @@ pub(super) fn parse_file_name(pdf_url: &str) -> FileName {
 }
 
 /// The first date in `name`, with the text that follows it.
-pub(super) fn sitting_date(name: &str, upload_year: Option<i32>) -> Option<(NaiveDate, &str)> {
+pub(in crate::parliament) fn sitting_date(
+    name: &str,
+    upload_year: Option<i32>,
+) -> Option<(NaiveDate, &str)> {
     for caps in DAY_MONTH_YEAR.captures_iter(name) {
         let (Some(month), Ok(day), Ok(year)) = (
             month_number(&caps[3]),
@@ -250,7 +253,7 @@ fn checked_date(
 
 /// The session named after the date: a letter ("(A)", "2015P"), a word
 /// ("Morning Sitting") or a clock time ("at 2.30 p.m.").
-pub(super) fn session_type(rest: &str) -> Option<&'static str> {
+pub(in crate::parliament) fn session_type(rest: &str) -> Option<&'static str> {
     let from_letter = SESSION_LETTER
         .captures(rest)
         .map(|c| c[1].to_ascii_lowercase());
@@ -283,7 +286,7 @@ fn strip_pdf_extension(name: &str) -> &str {
 }
 
 /// Decode `%XX` escapes. Invalid escapes are kept as written.
-pub(super) fn percent_decode(s: &str) -> String {
+pub(in crate::parliament) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

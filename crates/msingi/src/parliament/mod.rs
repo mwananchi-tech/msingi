@@ -2,16 +2,14 @@
 //!
 //! Each House publishes its Hansard as a paged list of PDFs, most with a link
 //! to the sitting's video. This module finds the sittings on those lists.
-//! Reading the PDFs is left to the transcript code in `mzalendo::current::pdf`.
+//! Reading the PDFs is left to `crate::hansard_pdf`.
 //!
 //! Parliament also keeps every Hansard since 1995 in two DSpace
-//! repositories, one per House, which `repository` reads.
+//! repositories, one per House, which `parser::repository` reads.
 
-pub(crate) mod committees;
-mod listing;
-mod repository;
+mod parser;
 pub(crate) mod scraper;
-pub(crate) mod types;
+pub mod types;
 
 pub(crate) const BASE_URL: &str = "https://www.parliament.go.ke";
 

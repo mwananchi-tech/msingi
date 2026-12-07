@@ -8,6 +8,8 @@ pub enum IngestError {
     Scraper(#[from] ScraperError),
     #[error("Kenya Law scraper error: {0}")]
     KenyaLaw(#[from] msingi::kenya_law::ScraperError),
+    #[error("Source error: {0}")]
+    Source(#[from] msingi::source::SourceError),
     #[error("Parliament scraper error: {0}")]
     Parliament(#[from] msingi::parliament::ScraperError),
     #[error("Embed error: {0}")]

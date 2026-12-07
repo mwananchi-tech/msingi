@@ -11,11 +11,17 @@ Guide for coding agents (and humans) working in this repository. It documents th
 ```
 crates/
   msingi/          Core scraper/parser library
-    src/mzalendo/    Everything read from mzalendo:
+    src/mzalendo/    mzalendo.com, one module per site:
       archive/         Old site: info.mzalendo.com (pre-2013-03-28), HTML parsing
-      current/         Current site: mzalendo.com — listing scraper + in-process PDF extraction
-      unified/         HansardScraper facade: automatic source routing + merged queries
-    src/parliament/  Parliament's own sites: parliament.go.ke listings, DSpace Hansard repositories
+      current/         Current site: mzalendo.com — listings, members, bill tracker
+      unified/         HansardScraper: mzalendo's facade, routing archive/current + merged queries
+    src/parliament/  Parliament's own sites: Hansard listings, DSpace repositories, committees
+      parser/          listing.rs, repository.rs, committees.rs (one parser per kind of page)
+    src/kenya_law/   kenyalaw.org: the bill listing
+    src/hansard_pdf.rs  Parliament's Hansard PDF format (cover + transcript), read by both
+                        mzalendo (which re-hosts the PDFs) and Parliament
+    src/source.rs    Traits for what each source offers (HansardPdfSource, CommitteeSource,
+                     MemberSource, BillListSource), implemented by each source's scraper
     fixtures/        Saved HTML/PDF pages used by offline parser tests
   msingi-cli/      `msingi` binary: sittings/sitting/members/all-members/profile, JSON/CSV/Parquet
   msingi-mcp/      MCP server (stdio: mcp-local, HTTP/SSE: mcp-web)
@@ -27,6 +33,16 @@ monitoring/          Prometheus + Grafana provisioning (make metrics-up)
 .spec*.md            Scratch planning docs at the repo root — not canonical documentation.
                     .spec.current.TODOs.md tracks open feature TODOs (voting patterns, committees).
 ```
+
+## Sources
+
+Each source is its own module with its own scraper; never reach one source through another's.
+
+- **One module per source**, laid out the same way: `mod.rs` (what the source is, its base URL, its public re-exports), `scraper.rs` (HTTP only: requests, pacing, retries, the `ScraperError` type), `parser.rs` (turning pages into types, no network; a `parser/` directory with one file per kind of page when there are several), and `types.rs` (what the parser returns).
+- **Public scraper per source**: `msingi::HansardScraper` (mzalendo), `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. `HansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
+- **Traits for capabilities** live in `msingi::source`. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
+- **Fixtures** live under `crates/msingi/fixtures/<source>/` and are what the parser tests read.
+- **Scope to what exists.** Prod holds 13th-Parliament data. Parliament's committees exist only for the sitting Parliament, so `fetch_committees` refuses any other.
 
 ## Commands
 
@@ -101,4 +117,4 @@ Ingestion and enrichment flows are documented in depth in [docs/ingestion.md](do
 
 ## Working with the live site
 
-mzalendo.com is a third-party source: default ingest concurrency is 4 and tests use fixtures, not the network. When a page format breaks the parsers, the fix loop is: save the page as a fixture → reproduce against the fixture → patch the parser → add/extend the fixture test. Scrapers live in `crates/msingi/src/mzalendo/{current,archive,unified}` and `crates/msingi/src/parliament`; PDF extraction in `src/mzalendo/current/pdf.rs` rejects pages requiring OCR rather than guessing.
+mzalendo.com is a third-party source: default ingest concurrency is 4 and tests use fixtures, not the network. When a page format breaks the parsers, the fix loop is: save the page as a fixture → reproduce against the fixture → patch the parser → add/extend the fixture test. Scrapers live in `crates/msingi/src/{mzalendo,parliament,kenya_law}` (see Sources); PDF extraction in `src/hansard_pdf.rs` rejects pages requiring OCR rather than guessing.

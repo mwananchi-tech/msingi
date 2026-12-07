@@ -5,7 +5,7 @@
 //! House, the date and a stable Akoma Ntoso link. Unfiltered paging stops at
 //! page 10, so the scraper pages one year at a time.
 
-mod listing;
+mod parser;
 pub(crate) mod scraper;
 pub(crate) mod types;
 

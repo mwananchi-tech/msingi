@@ -3,11 +3,11 @@ use super::parser::{
     parse_bills_page_info, parse_hansard_list, parse_hansard_page_identity, parse_hansard_pdf_url,
     parse_member_list, parse_member_profile, parse_page_info, parse_parliamentary_activity,
 };
-use super::pdf::{self, PdfError};
 use super::types::{
-    Bill, BillTrackerEntry, BillTrackerPage, HansardListing, HansardPdfCover, HansardSitting,
-    House, Member, MemberProfile, ParliamentaryActivity,
+    Bill, BillTrackerEntry, BillTrackerPage, HansardListing, HansardSitting, House, Member,
+    MemberProfile, ParliamentaryActivity,
 };
+use crate::hansard_pdf::{self as pdf, PdfError};
 
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, future};
@@ -401,18 +401,6 @@ impl WebScraper {
             .inspect_err(|e| log::error!("Decode error: {e:?}"))?;
 
         Ok(html)
-    }
-
-    /// Read the house, date and start time from the first page of a Hansard
-    /// PDF on a trusted host, without parsing the transcript.
-    pub async fn fetch_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
-        if !is_trusted_pdf_url(pdf_url) {
-            return Err(ScraperError::UnsupportedPdfHost(pdf_url.to_owned()));
-        }
-        log::info!("Fetching hansard PDF cover: {pdf_url}");
-        let pdf_bytes = self.get_bytes(pdf_url).await?;
-        let text = pdf::extract_text(pdf_bytes).await?;
-        Ok(pdf::parse_cover(&text)?)
     }
 
     async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, ScraperError> {
