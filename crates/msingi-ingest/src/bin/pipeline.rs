@@ -234,7 +234,7 @@ impl ParliamentSourcesCmd {
             };
 
         log::info!(
-            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} session conflicts, {} cover errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed",
+            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} session conflicts, {} cover errors, {} write errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed, {} write errors",
             report.listed,
             report.attached_total(),
             report.attached,
@@ -243,12 +243,14 @@ impl ParliamentSourcesCmd {
             report.ambiguous.len(),
             report.session_conflicts.len(),
             report.cover_errors.len(),
+            report.store_errors.len(),
             report.skipped_rows.len(),
             report.only_held_days.len(),
             report.videos_set,
             report.videos_already,
             report.videos_differ.len(),
             report.videos_unconfirmed.len(),
+            report.video_errors.len(),
         );
         if let Some(path) = &self.report {
             match serde_json::to_vec_pretty(&report) {
