@@ -174,7 +174,8 @@ async fn section_count(source: &impl TranscriptSource, url: &str) -> Result<usiz
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // mzalendo serves sitting pages and Parliament serves its Hansard PDFs,
     // so the same function reads either.
-    let page = section_count(&MzalendoHansardScraper::new()?, "senate/2026-11-25").await?;
+    // A bare number is a document id on mzalendo's current site.
+    let page = section_count(&MzalendoHansardScraper::new()?, "3237").await?;
     let pdf = section_count(
         &ParliamentScraper::new()?,
         "https://www.parliament.go.ke/sites/default/files/2026-11/hansard.pdf",
