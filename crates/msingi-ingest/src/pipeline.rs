@@ -591,7 +591,22 @@ impl<S: DataStore> IngestPipeline<S> {
         };
         let mut stats = ParliamentTranscriptStats::default();
         for target in targets {
-            let held: HansardSitting = match serde_json::from_value(target.held) {
+            let raw = match self.store.stored_sitting(target.sitting_id).await {
+                Ok(Some((_, raw))) => raw,
+                Ok(None) => {
+                    run.record_failure(
+                        &target.pdf_url,
+                        "read_stored",
+                        &"the sitting no longer holds a transcript",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    run.record_failure(&target.pdf_url, "read_stored", &error);
+                    continue;
+                }
+            };
+            let held: HansardSitting = match serde_json::from_value(raw) {
                 Ok(held) => held,
                 Err(error) => {
                     run.record_failure(&target.pdf_url, "parse_stored", &error);
@@ -818,7 +833,7 @@ impl<S: DataStore> IngestPipeline<S> {
                 }),
             )
             .await?;
-        let stored = match self.store.stored_sittings(start, end).await {
+        let stored = match self.store.stored_sitting_ids(start, end).await {
             Ok(stored) => stored,
             Err(error) => {
                 self.store
@@ -832,7 +847,23 @@ impl<S: DataStore> IngestPipeline<S> {
             ..Default::default()
         };
         let mut stats = IngestStats::default();
-        for (parliament, raw) in stored {
+        for sitting_id in stored {
+            let (parliament, raw) = match self.store.stored_sitting(sitting_id).await {
+                Ok(Some((Some(parliament), raw))) => (parliament, raw),
+                // Changed or removed since the ids were read.
+                Ok(Some((None, _))) | Ok(None) => {
+                    run.record_failure(
+                        &sitting_id.to_string(),
+                        "read_stored",
+                        &"the sitting no longer holds a transcript and parliament",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    run.record_failure(&sitting_id.to_string(), "read_stored", &error);
+                    continue;
+                }
+            };
             let url = raw
                 .get("url")
                 .and_then(|url| url.as_str())

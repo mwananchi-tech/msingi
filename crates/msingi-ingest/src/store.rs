@@ -16,8 +16,6 @@ use crate::youtube::{SectionAnchor, TranscriptSegment};
 pub struct ParliamentTranscriptTarget {
     pub sitting_id: Uuid,
     pub pdf_url: String,
-    /// The transcript held now, as stored.
-    pub held: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,7 +537,8 @@ pub trait DataStore: Send + Sync {
     async fn attached_parliament_pdf_keys(&self) -> Result<Vec<String>>;
 
     /// Every sitting of a parliament with a Parliament PDF attached: the
-    /// sitting, the PDF, and the transcript held now.
+    /// sitting and the PDF. Read each transcript held now with
+    /// [`DataStore::stored_sitting`] as it is reached.
     async fn parliament_transcript_targets(
         &self,
         parliament: &str,
@@ -576,13 +575,21 @@ pub trait DataStore: Send + Sync {
     /// comparison share one normalizer.
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>>;
 
-    /// Stored sittings in a date range, as (parliament, transcript JSON),
-    /// oldest first, for rebuilding what is extracted from them.
-    async fn stored_sittings(
+    /// The ids of stored sittings with a transcript in a date range, oldest
+    /// first, for rebuilding what is extracted from them.
+    async fn stored_sitting_ids(
         &self,
         start: Option<chrono::NaiveDate>,
         end: Option<chrono::NaiveDate>,
-    ) -> Result<Vec<(String, serde_json::Value)>>;
+    ) -> Result<Vec<Uuid>>;
+
+    /// One stored sitting's parliament and transcript JSON. Transcripts are
+    /// read one at a time: all of them together are hundreds of megabytes,
+    /// more than the connection pooler will pass in one result.
+    async fn stored_sitting(
+        &self,
+        sitting_id: Uuid,
+    ) -> Result<Option<(Option<String>, serde_json::Value)>>;
 
     /// Record a bill's tracker stage and journey. Fresh tracker data is
     /// truth, so these columns are replaced rather than coalesced.
