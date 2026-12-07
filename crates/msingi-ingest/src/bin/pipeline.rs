@@ -82,6 +82,9 @@ struct ParliamentTranscriptsCmd {
 }
 
 impl ParliamentTranscriptsCmd {
+    /// Read each held sitting's transcript from Parliament's PDF, and with
+    /// `--add-missing` add the sittings only Parliament lists. Exits non-zero
+    /// if either step fails.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
         let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
             log::error!("parliament-transcripts: could not build the scraper: {e}");
@@ -132,6 +135,8 @@ struct ReextractCmd {
 }
 
 impl ReextractCmd {
+    /// Rebuild speakers, bill mentions and topics from the stored transcripts,
+    /// fetching nothing. Exits non-zero on failure.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
         match pipeline
             .reextract_sittings(self.start_date, self.end_date)
@@ -172,6 +177,8 @@ enum HouseArg {
 }
 
 impl ParliamentSourcesCmd {
+    /// Attach Parliament's listed Hansard PDFs to the sittings they record,
+    /// recording the run either way. Exits non-zero if the crawl fails.
     async fn run(&self, store: &PostgresStore) {
         use msingi::House;
         use msingi_ingest::parliament_sources::{PARLIAMENT_SOURCE_KEY, attach_parliament_pdfs};
@@ -465,6 +472,8 @@ impl EnrichCmd {
         }
     }
 
+    /// The per-target wall-clock budget, when one is set: past it the batch
+    /// loop stops and the next run picks up the backlog.
     fn time_budget(&self) -> Option<std::time::Duration> {
         self.time_budget_mins
             .map(|mins| std::time::Duration::from_secs(mins * 60))
@@ -507,6 +516,8 @@ impl EnrichCmd {
         summarizer
     }
 
+    /// Run one enrich target. Exits non-zero when a target reports a failing
+    /// provider or database, so a broken run is not green.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
         let store = pipeline.store();
         let summarizer = pipeline.summarizer.as_deref().unwrap_or_else(|| {
@@ -556,6 +567,8 @@ impl EnrichCmd {
         }
     }
 
+    /// Summarize each bill's appearance in a sitting — the debate, arguments
+    /// and outcome — into `bill_mentions.summary`.
     async fn run_bill_mentions(
         &self,
         store: &PostgresStore,
@@ -623,6 +636,8 @@ impl EnrichCmd {
         log::info!("bill-mentions complete: {total} summaries written");
     }
 
+    /// Summarize each bill's whole journey across sittings into `bills.summary`,
+    /// from its mentions' stages and earlier summaries.
     async fn run_bill_journeys(
         &self,
         store: &PostgresStore,
@@ -685,6 +700,8 @@ impl EnrichCmd {
         log::info!("bill-journeys complete: {total} summaries written");
     }
 
+    /// Summarize one speaker's contributions to a bill debate into
+    /// `bill_mention_speakers.summary`.
     async fn run_bill_speakers(
         &self,
         store: &PostgresStore,
@@ -758,6 +775,8 @@ impl EnrichCmd {
         log::info!("bill-speakers complete: {total} summaries written");
     }
 
+    /// Summarize each topic's appearance in a sitting, all speakers together,
+    /// into `topics.summary`.
     async fn run_topics(
         &self,
         store: &PostgresStore,
@@ -820,6 +839,8 @@ impl EnrichCmd {
         log::info!("topics complete: {total} summaries written");
     }
 
+    /// Summarize one speaker's contributions to a topic into
+    /// `topic_speakers.summary`.
     async fn run_topic_speakers(
         &self,
         store: &PostgresStore,
@@ -1193,6 +1214,8 @@ impl EnrichCmd {
         );
     }
 
+    /// Summarize a whole sitting into `sittings.generated_summary`. Full
+    /// transcripts are large, so concurrency is capped at 2.
     async fn run_sittings(
         &self,
         store: &PostgresStore,
@@ -1702,10 +1725,12 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
     response.text().await.map_err(|e| e.to_string())
 }
 
+/// Parse a `YYYY-MM-DD` flag value, naming the expected shape on failure.
 fn parse_date(s: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| format!("expected YYYY-MM-DD, got '{s}'"))
 }
 
+/// Parse the flags, connect and migrate, then run the subcommand.
 #[tokio::main]
 async fn main() {
     env_logger::Builder::new()
