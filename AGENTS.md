@@ -21,7 +21,7 @@ crates/
     src/hansard_pdf.rs  Parliament's Hansard PDF format (cover + transcript), read by both
                         mzalendo (which re-hosts the PDFs) and Parliament
     src/source.rs    Traits for what each source offers (HansardPdfSource, CommitteeSource,
-                     MemberSource, BillListSource), implemented by each source's scraper
+                     MemberSource, BillListSource); the impls live in each source's mod.rs
     fixtures/        Saved HTML/PDF pages used by offline parser tests
   msingi-cli/      `msingi` binary: sittings/sitting/members/all-members/profile, JSON/CSV/Parquet
   msingi-mcp/      MCP server (stdio: mcp-local, HTTP/SSE: mcp-web)
@@ -40,7 +40,7 @@ Each source is its own module with its own scraper; never reach one source throu
 
 - **One module per source**, laid out the same way: `mod.rs` (what the source is, its base URL, its public re-exports), `scraper.rs` (HTTP only: requests, pacing, retries, the `ScraperError` type), `parser.rs` (turning pages into types, no network; a `parser/` directory with one file per kind of page when there are several), and `types.rs` (what the parser returns).
 - **Public scraper per source**: `msingi::HansardScraper` (mzalendo), `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. `HansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
-- **Traits for capabilities** live in `msingi::source`. Its impls name each scraper and type by its full path (`impl CommitteeSource for crate::parliament::ParliamentScraper`), with no top-level imports, so which source implements which trait reads off the impl line. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
+- **Traits for capabilities** live in `msingi::source`. Each source implements them in its own `mod.rs`, next to its scraper (`impl CommitteeSource for ParliamentScraper` sits in `parliament/mod.rs`), so which traits a source offers reads off its module. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
 - **Fixtures** live under `crates/msingi/fixtures/<source>/` and are what the parser tests read.
 - **Scope to what exists.** Prod holds 13th-Parliament data. Parliament's committees exist only for the sitting Parliament, so `fetch_committees` refuses any other.
 
