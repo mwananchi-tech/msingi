@@ -11,9 +11,10 @@ use crate::{
 };
 
 use super::types::{
-    Bill, BillTrackerEntry, BillTrackerPage, DataSource, HansardListing, HansardSitting, Member,
-    MemberProfile, ParliamentaryActivity, SittingListOptions,
+    Bill, BillTrackerEntry, BillTrackerPage, MemberProfile, ParliamentaryActivity,
+    SittingListOptions,
 };
+use crate::types::{DataSource, HansardListing, HansardSitting, Member};
 
 fn current_cutoff() -> NaiveDate {
     NaiveDate::from_ymd_opt(2013, 3, 28).expect("valid date")
@@ -169,14 +170,14 @@ impl HansardScraper {
         let source = slug::sitting_source(url_or_slug);
         let url = slug::sitting_url(source, url_or_slug);
         match source {
-            DataSource::Archive => {
+            DataSource::MzalendoArchive => {
                 let sitting = self.archive.fetch_hansard_sitting(&url, false).await?;
                 Ok(HansardSitting::from_archive(sitting, url))
             }
             // `sitting_source` never answers Parliament: its PDFs are read by
             // `ParliamentScraper`. A Parliament URL given here goes to the
             // current site's reader, which accepts Parliament's PDF hosts.
-            DataSource::Current | DataSource::Parliament => {
+            DataSource::MzalendoCurrent | DataSource::Parliament => {
                 let sitting = self.current.fetch_hansard_sitting(&url).await?;
                 Ok(HansardSitting::from_current(sitting, url))
             }

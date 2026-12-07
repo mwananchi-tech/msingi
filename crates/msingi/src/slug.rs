@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::mzalendo::unified::types::DataSource;
+use crate::types::DataSource;
 
 const ARCHIVE_BASE: &str = "https://info.mzalendo.com";
 const CURRENT_BASE: &str = "https://mzalendo.com";
@@ -94,9 +94,9 @@ pub(crate) fn sitting_source(input: &str) -> DataSource {
         || input.contains(ARCHIVE_SITTING_PATH)
         || ARCHIVE_SITTING_SLUG.is_match(input.trim_matches('/'))
     {
-        DataSource::Archive
+        DataSource::MzalendoArchive
     } else {
-        DataSource::Current
+        DataSource::MzalendoCurrent
     }
 }
 
@@ -107,19 +107,21 @@ pub(crate) fn sitting_url(source: DataSource, input: &str) -> String {
     }
     match source {
         DataSource::Parliament => input.to_string(),
-        DataSource::Archive if input.starts_with('/') => format!("{ARCHIVE_BASE}{input}"),
-        DataSource::Archive => format!(
+        DataSource::MzalendoArchive if input.starts_with('/') => format!("{ARCHIVE_BASE}{input}"),
+        DataSource::MzalendoArchive => format!(
             "{ARCHIVE_BASE}{ARCHIVE_SITTING_PATH}{}",
             input.trim_matches('/')
         ),
-        DataSource::Current if input.starts_with('/') => {
+        DataSource::MzalendoCurrent if input.starts_with('/') => {
             format!("{CURRENT_BASE}{}", input.trim_end_matches('/'))
         }
-        DataSource::Current if CURRENT_DOCUMENT_ID.is_match(input.trim_matches('/')) => format!(
-            "{CURRENT_BASE}{CURRENT_HANSARD_PATH}document/{}",
-            input.trim_matches('/')
-        ),
-        DataSource::Current => format!(
+        DataSource::MzalendoCurrent if CURRENT_DOCUMENT_ID.is_match(input.trim_matches('/')) => {
+            format!(
+                "{CURRENT_BASE}{CURRENT_HANSARD_PATH}document/{}",
+                input.trim_matches('/')
+            )
+        }
+        DataSource::MzalendoCurrent => format!(
             "{CURRENT_BASE}{CURRENT_HANSARD_PATH}{}",
             input.trim_matches('/')
         ),
@@ -151,7 +153,7 @@ mod tests {
         assert_eq!(
             resolve("3409"),
             (
-                DataSource::Current,
+                DataSource::MzalendoCurrent,
                 "https://mzalendo.com/democracy-tools/hansard/document/3409".to_string()
             )
         );
@@ -162,7 +164,7 @@ mod tests {
         assert_eq!(
             resolve("thursday-12th-february-2026-afternoon-sitting-2438"),
             (
-                DataSource::Current,
+                DataSource::MzalendoCurrent,
                 "https://mzalendo.com/democracy-tools/hansard/thursday-12th-february-2026-afternoon-sitting-2438".to_string()
             )
         );
@@ -173,29 +175,35 @@ mod tests {
         assert_eq!(
             resolve("national_assembly/2006-03-22-14-30-00"),
             (
-                DataSource::Archive,
+                DataSource::MzalendoArchive,
                 "https://info.mzalendo.com/hansard/sitting/national_assembly/2006-03-22-14-30-00"
                     .to_string()
             )
         );
-        assert_eq!(resolve("senate/2006-03-21").0, DataSource::Archive);
+        assert_eq!(resolve("senate/2006-03-21").0, DataSource::MzalendoArchive);
     }
 
     #[test]
     fn sitting_urls_and_paths_still_resolve() {
         let current = "https://mzalendo.com/democracy-tools/hansard/document/3409/";
-        assert_eq!(resolve(current), (DataSource::Current, current.to_string()));
+        assert_eq!(
+            resolve(current),
+            (DataSource::MzalendoCurrent, current.to_string())
+        );
 
         let archive = "https://info.mzalendo.com/hansard/sitting/senate/2020-12-29-14-30-00";
-        assert_eq!(resolve(archive), (DataSource::Archive, archive.to_string()));
+        assert_eq!(
+            resolve(archive),
+            (DataSource::MzalendoArchive, archive.to_string())
+        );
         assert_eq!(
             resolve("/hansard/sitting/senate/2020-12-29-14-30-00"),
-            (DataSource::Archive, archive.to_string())
+            (DataSource::MzalendoArchive, archive.to_string())
         );
         assert_eq!(
             resolve("/democracy-tools/hansard/document/3409/"),
             (
-                DataSource::Current,
+                DataSource::MzalendoCurrent,
                 current.trim_end_matches('/').to_string()
             )
         );

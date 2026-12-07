@@ -53,10 +53,7 @@ pub trait HansardPdfSource: Source + Sync {
 #[async_trait]
 pub trait TranscriptSource: Source + Sync {
     /// The transcript at `url`: a sitting page or PDF this source serves.
-    async fn transcript(
-        &self,
-        url: &str,
-    ) -> Result<crate::mzalendo::unified::types::HansardSitting, SourceError>;
+    async fn transcript(&self, url: &str) -> Result<crate::types::HansardSitting, SourceError>;
 }
 
 /// Lists a House's committees, with their members and reports.
@@ -83,7 +80,7 @@ pub trait MemberSource: Source + Sync {
         &self,
         house: crate::types::House,
         parliament: &str,
-    ) -> Result<Vec<crate::mzalendo::unified::types::Member>, SourceError>;
+    ) -> Result<Vec<crate::types::Member>, SourceError>;
 }
 
 /// A bill as a listing of bills gives it.
@@ -129,10 +126,7 @@ impl Source for crate::mzalendo::unified::HansardScraper {
 
 #[async_trait]
 impl TranscriptSource for crate::mzalendo::unified::HansardScraper {
-    async fn transcript(
-        &self,
-        url: &str,
-    ) -> Result<crate::mzalendo::unified::types::HansardSitting, SourceError> {
+    async fn transcript(&self, url: &str) -> Result<crate::types::HansardSitting, SourceError> {
         Ok(self.get_sitting(url).await?)
     }
 }
@@ -143,7 +137,7 @@ impl MemberSource for crate::mzalendo::unified::HansardScraper {
         &self,
         house: crate::types::House,
         parliament: &str,
-    ) -> Result<Vec<crate::mzalendo::unified::types::Member>, SourceError> {
+    ) -> Result<Vec<crate::types::Member>, SourceError> {
         Ok(self.list_all_members(house, parliament).await?)
     }
 }
@@ -204,10 +198,7 @@ impl HansardPdfSource for crate::parliament::ParliamentScraper {
 
 #[async_trait]
 impl TranscriptSource for crate::parliament::ParliamentScraper {
-    async fn transcript(
-        &self,
-        url: &str,
-    ) -> Result<crate::mzalendo::unified::types::HansardSitting, SourceError> {
+    async fn transcript(&self, url: &str) -> Result<crate::types::HansardSitting, SourceError> {
         Ok(self.fetch_transcript(url).await?)
     }
 }
