@@ -1,11 +1,11 @@
-use msingi::ScraperError;
+use msingi::mzalendo::MzalendoScraperError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
     #[error("Store error: {0}")]
     Store(String),
     #[error("Scraper error: {0}")]
-    Scraper(#[from] ScraperError),
+    Scraper(#[from] MzalendoScraperError),
     #[error("Kenya Law scraper error: {0}")]
     KenyaLaw(#[from] msingi::kenya_law::ScraperError),
     #[error("Source error: {0}")]

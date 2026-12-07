@@ -4,7 +4,7 @@ use std::str::FromStr;
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand, ValueEnum};
 use log::LevelFilter;
-use msingi::{HansardScraper, House, SittingListOptions, slug};
+use msingi::{House, MzalendoHansardScraper, SittingListOptions, slug};
 use polars::prelude::*;
 
 #[derive(Parser)]
@@ -332,7 +332,7 @@ async fn main() {
         .filter_level(cli.log_level.into())
         .init();
 
-    let scraper = HansardScraper::new().unwrap_or_else(|e| {
+    let scraper = MzalendoHansardScraper::new().unwrap_or_else(|e| {
         log::error!("Failed to create scraper: {}", e);
         process::exit(1);
     });

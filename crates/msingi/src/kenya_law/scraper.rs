@@ -24,13 +24,13 @@ pub enum ScraperError {
 }
 
 #[derive(Debug, Clone)]
-pub struct WebScraper {
+pub struct KenyaLawScraper {
     client: Client,
     base_url: String,
     interval: Duration,
 }
 
-impl WebScraper {
+impl KenyaLawScraper {
     /// A scraper for Kenya Law's bill listing.
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()

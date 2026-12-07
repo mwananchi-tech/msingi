@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 
-/// Options for [`HansardScraper::list_sittings`].
+/// Options for [`crate::mzalendo::unified::MzalendoHansardScraper::list_sittings`].
 ///
 /// The data source is chosen automatically:
 /// - No dates → current source, paged via `page`/`all`.

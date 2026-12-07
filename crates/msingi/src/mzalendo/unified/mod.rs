@@ -1,4 +1,4 @@
 pub mod scraper;
 pub mod types;
 
-pub use scraper::{HansardScraper, ScraperError};
+pub use scraper::{MzalendoHansardScraper, MzalendoScraperError};

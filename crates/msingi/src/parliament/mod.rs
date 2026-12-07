@@ -20,7 +20,7 @@ use crate::source::{CommitteeSource, HansardPdfSource, Source, SourceError, Tran
 
 pub(crate) const BASE_URL: &str = "https://www.parliament.go.ke";
 
-pub use scraper::{ScraperError, WebScraper as ParliamentScraper};
+pub use scraper::{ParliamentScraper, ScraperError};
 
 /// The Parliament sitting today, such as `13th-parliament`. Parliament's
 /// site shows only the sitting Parliament's committees, so committees are
