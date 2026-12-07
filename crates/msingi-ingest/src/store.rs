@@ -525,6 +525,13 @@ pub trait DataStore: Send + Sync {
     /// so the better transcript is not overwritten.
     async fn list_parliament_transcript_sources(&self) -> Result<Vec<SittingSourceIdentity>>;
 
+    /// Every (House, date) we hold a sitting for, in any parliament.
+    async fn held_sitting_days(&self) -> Result<Vec<(String, NaiveDate)>>;
+
+    /// The external keys (file paths) of every Parliament PDF attached to a
+    /// sitting.
+    async fn attached_parliament_pdf_keys(&self) -> Result<Vec<String>>;
+
     /// Every sitting of a parliament with a Parliament PDF attached: the
     /// sitting, the PDF, and the transcript held now.
     async fn parliament_transcript_targets(

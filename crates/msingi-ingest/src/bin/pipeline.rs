@@ -63,6 +63,19 @@ struct ParliamentTranscriptsCmd {
     #[arg(long, default_value = "13th-parliament")]
     parliament: String,
 
+    /// Also add the sittings only Parliament lists: PDFs for a House and day
+    /// we hold no sitting for. Limit it with --start-date and --end-date.
+    #[arg(long)]
+    add_missing: bool,
+
+    /// With --add-missing, only PDFs from this date (YYYY-MM-DD)
+    #[arg(long)]
+    start_date: Option<NaiveDate>,
+
+    /// With --add-missing, only PDFs up to this date (YYYY-MM-DD)
+    #[arg(long)]
+    end_date: Option<NaiveDate>,
+
     /// Read and compare without writing
     #[arg(long)]
     dry_run: bool,
@@ -74,6 +87,7 @@ impl ParliamentTranscriptsCmd {
             log::error!("parliament-transcripts: could not build the scraper: {e}");
             process::exit(1);
         });
+        let mut failed = false;
         match pipeline
             .ingest_parliament_transcripts(&scraper, &self.parliament)
             .await
@@ -81,8 +95,23 @@ impl ParliamentTranscriptsCmd {
             Ok(stats) => log::info!("parliament-transcripts: {stats}"),
             Err(error) => {
                 log::error!("parliament-transcripts failed: {error}");
-                process::exit(1);
+                failed = true;
             }
+        }
+        if self.add_missing {
+            match pipeline
+                .add_parliament_sittings(&scraper, &self.parliament, self.start_date, self.end_date)
+                .await
+            {
+                Ok(stats) => log::info!("parliament-transcripts: new sittings: {stats}"),
+                Err(error) => {
+                    log::error!("parliament-transcripts: new sittings failed: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            process::exit(1);
         }
     }
 }

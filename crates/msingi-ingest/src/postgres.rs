@@ -1350,6 +1350,17 @@ impl DataStore for PostgresStore {
             .collect())
     }
 
+    async fn held_sitting_days(&self) -> Result<Vec<(String, NaiveDate)>> {
+        Ok(sqlx::query_as("SELECT DISTINCT house, date FROM sittings")
+            .persistent(false)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    async fn attached_parliament_pdf_keys(&self) -> Result<Vec<String>> {
+        Ok(self.parliament_pdf_sittings().await?.into_keys().collect())
+    }
+
     async fn parliament_transcript_targets(
         &self,
         parliament: &str,

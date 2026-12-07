@@ -668,6 +668,131 @@ impl<S: DataStore> IngestPipeline<S> {
         Ok(stats)
     }
 
+    /// Add the sittings only Parliament lists: a Hansard PDF on a House's
+    /// listing, in the date range, for a House and day we hold no sitting
+    /// for. Each is read from the PDF, checked against the listing's House
+    /// and date, and stored as a new sitting whose identity is the PDF.
+    ///
+    /// Days we already hold are left to `parliament-sources`, which attaches
+    /// the PDF to the held sitting, so this never makes a second sitting for
+    /// a day. Run `parliament-sources` afterwards to give the new sittings
+    /// their videos.
+    pub async fn add_parliament_sittings<T>(
+        &self,
+        source: &T,
+        parliament: &str,
+        start: Option<chrono::NaiveDate>,
+        end: Option<chrono::NaiveDate>,
+    ) -> Result<NewParliamentSittings>
+    where
+        T: msingi::source::HansardPdfSource + msingi::source::TranscriptSource + ?Sized,
+    {
+        let run_id = self
+            .store
+            .start_ingestion_run(
+                crate::parliament_sources::PARLIAMENT_SOURCE_KEY,
+                serde_json::json!({
+                    "operation": "parliament_new_sittings",
+                    "parliament": parliament,
+                    "start_date": start,
+                    "end_date": end,
+                    "dry_run": self.dry_run,
+                }),
+            )
+            .await?;
+        let held = match self.store.held_sitting_days().await {
+            Ok(days) => days.into_iter().collect::<std::collections::HashSet<_>>(),
+            Err(error) => {
+                self.store
+                    .finish_ingestion_run(run_id, &failed_before_discovery(&error.to_string()))
+                    .await?;
+                return Err(error);
+            }
+        };
+        let attached: std::collections::HashSet<String> =
+            match self.store.attached_parliament_pdf_keys().await {
+                Ok(keys) => keys.into_iter().collect(),
+                Err(error) => {
+                    self.store
+                        .finish_ingestion_run(run_id, &failed_before_discovery(&error.to_string()))
+                        .await?;
+                    return Err(error);
+                }
+            };
+        let mut run = RunAccumulator::default();
+        let mut stats = NewParliamentSittings::default();
+        for house in [msingi::House::NationalAssembly, msingi::House::Senate] {
+            let crawl = match source.hansard_pdfs(house, parliament).await {
+                Ok(crawl) => crawl,
+                Err(error) => {
+                    run.record_failure(&format!("{house} listing"), "fetch", &error);
+                    continue;
+                }
+            };
+            for listing in crawl.listings {
+                if start.is_some_and(|start| listing.date < start)
+                    || end.is_some_and(|end| listing.date > end)
+                {
+                    continue;
+                }
+                run.discovered += 1;
+                let key = SittingSourceIdentity::parliament_pdf(&listing.pdf_url).external_key;
+                if key.is_some_and(|key| attached.contains(&key)) {
+                    stats.attached += 1;
+                    run.record_already_ingested();
+                    continue;
+                }
+                if held.contains(&(house.to_string(), listing.date)) {
+                    stats.held_day += 1;
+                    run.record_already_ingested();
+                    continue;
+                }
+                let mut sitting = match source.transcript(&listing.pdf_url).await {
+                    Ok(sitting) => sitting,
+                    Err(error) => {
+                        run.record_failure(&listing.pdf_url, "fetch_or_parse", &error);
+                        continue;
+                    }
+                };
+                if sitting.house != listing.house || sitting.date != listing.date {
+                    let mismatch = format!(
+                        "PDF records {} {}, the listing {} {}",
+                        sitting.house, sitting.date, listing.house, listing.date
+                    );
+                    run.record_failure(&listing.pdf_url, "validate", &mismatch);
+                    continue;
+                }
+                if let Some(session) = listing.session_type.as_deref() {
+                    sitting.session_type = session.to_owned();
+                }
+                if self.dry_run {
+                    stats.added += 1;
+                    run.succeeded += 1;
+                    continue;
+                }
+                match self.ingest_sitting(sitting, parliament).await {
+                    Ok(_) => {
+                        stats.added += 1;
+                        run.succeeded += 1;
+                    }
+                    Err(error) => run.record_failure(&listing.pdf_url, "store", &error),
+                }
+            }
+        }
+        stats.failed = run.failed;
+        let incomplete = run.is_incomplete();
+        self.store
+            .finish_ingestion_run(run_id, &run.completion())
+            .await?;
+        if incomplete {
+            return Err(crate::IngestError::Incomplete {
+                operation: "new parliament sittings".to_owned(),
+                details: format!("{} PDF(s) failed", run.failed),
+            });
+        }
+        Ok(stats)
+    }
+
     /// Rebuild the speakers, bill mentions and topics of stored sittings
     /// from the transcripts already held, without fetching anything. Use it
     /// after changing extraction. Each sitting goes through the same
@@ -1150,6 +1275,29 @@ const DOCUMENT_REFRESH_DAYS: i64 = 30;
 /// How long a tracker title is trusted before the page is read again. Names
 /// change less often than stages, so the check is cheap and infrequent.
 const NAME_REFRESH_DAYS: i64 = 30;
+
+/// What `add_parliament_sittings` did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NewParliamentSittings {
+    /// New sittings read from Parliament's PDFs.
+    pub added: u64,
+    /// PDFs already attached to a sitting.
+    pub attached: u64,
+    /// PDFs for a House and day we hold a sitting for, left to
+    /// `parliament-sources`.
+    pub held_day: u64,
+    pub failed: u64,
+}
+
+impl std::fmt::Display for NewParliamentSittings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "added={} attached={} held_day={} failed={}",
+            self.added, self.attached, self.held_day, self.failed
+        )
+    }
+}
 
 /// What `ingest_parliament_transcripts` did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
