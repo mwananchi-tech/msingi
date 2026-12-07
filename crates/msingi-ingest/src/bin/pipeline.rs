@@ -962,25 +962,6 @@ impl EnrichCmd {
             }
         );
 
-        // The channel scrape is only needed for sittings still missing
-        // their stream link; transcript fetches and alignment reuse the
-        // stored URL.
-        let mut index = std::collections::HashMap::new();
-        if pending.iter().any(|sitting| sitting.needs_link) {
-            log::info!("youtube: scraping the parliament channel's archived streams");
-            match youtube::stream::scrape_channel(&client).await {
-                Ok(streams) => {
-                    log::info!("youtube: {} archived streams scraped", streams.len());
-                    index = youtube::matcher::index_streams(&streams);
-                    log::info!("youtube: {} streams matched to sitting keys", index.len());
-                }
-                Err(error) => {
-                    log::error!("youtube: channel scrape failed: {error}");
-                    metrics.counter("youtube_failures", 1, &[("stage", "channel_scrape")]);
-                }
-            }
-        }
-
         let mut linked = 0u64;
         let mut transcripts = 0u64;
         let mut aligned = 0u64;
@@ -993,34 +974,38 @@ impl EnrichCmd {
         let mut consecutive_failures = 0u32;
         const FAILURE_BREAK: u32 = 10;
         for sitting in &pending {
-            let Some(key) = youtube::matcher::SittingKey::from_row(
-                &sitting.house,
-                sitting.date,
-                &sitting.session_type,
-            ) else {
+            let Some(key) =
+                youtube::SittingKey::from_row(&sitting.house, sitting.date, &sitting.session_type)
+            else {
                 no_match += 1;
                 continue;
             };
 
-            // Resolve the stream URL: match and gate when the link is
-            // missing, otherwise the stored URL.
+            // Resolve the stream URL: confirm the listing's video when the
+            // link is missing, otherwise use the stored URL.
             let watch_url: String = if sitting.needs_link {
-                let Some(stream) = index.get(&key) else {
+                let Some(video_id) = sitting
+                    .listed_youtube_url
+                    .as_deref()
+                    .and_then(msingi_ingest::parliament_sources::youtube_video_id)
+                else {
                     no_match += 1;
                     continue;
                 };
-                // Deterministic gate: the title match only proposed this
-                // candidate. Store the link only if the stream's exact
-                // live start timestamp agrees with the sitting's date and
+                let listed_url = format!("https://www.youtube.com/watch?v={video_id}");
+                // Deterministic gate: Parliament's listing proposed this
+                // video but its title did not clearly name the sitting.
+                // Store the link only if the stream's exact live start
+                // timestamp agrees with the sitting's date and
                 // morning/afternoon session (East Africa Time, UTC+3).
                 // YouTube rate-limits aggressive scraping with bot walls, so
                 // space the watch-page fetches and cool down after failures.
                 tokio::time::sleep(YOUTUBE_REQUEST_SPACING).await;
-                let watch_result = youtube::watch::live_broadcast_start(&client, &stream.video_id)
+                let watch_result = youtube::watch::live_broadcast_start(&client, &video_id)
                     .await
                     .inspect_err(|e| {
                         failed += 1;
-                        log::warn!("youtube: watch page failed for {}: {e}", stream.video_id);
+                        log::warn!("youtube: watch page failed for {video_id}: {e}");
                     });
                 if watch_result.is_err() {
                     consecutive_failures += 1;
@@ -1048,11 +1033,11 @@ impl EnrichCmd {
                 };
                 if eat.date_naive() != key.date || started_session != key.session_type {
                     log::warn!(
-                        "youtube: skipping {} {} — title matched but the stream started {} EAT ({})",
+                        "youtube: skipping {} {}: the listing's stream started {} EAT ({})",
                         key.date,
                         key.session_type,
                         eat.format("%Y-%m-%d %H:%M"),
-                        stream.watch_url()
+                        listed_url
                     );
                     unverified += 1;
                     continue;
@@ -1062,9 +1047,9 @@ impl EnrichCmd {
                     key.date,
                     key.house,
                     key.session_type,
-                    stream.watch_url()
+                    listed_url
                 );
-                stream.watch_url()
+                listed_url
             } else if let Some(url) = &sitting.youtube_url {
                 url.clone()
             } else {

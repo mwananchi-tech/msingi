@@ -82,6 +82,20 @@ type HeldBillRow = (
     Option<NaiveDate>,
 );
 
+/// id, date, house, session_type, raw_json, needs_link, needs_transcript,
+/// youtube_url, the listing's youtube_url
+type PendingYoutubeRow = (
+    Uuid,
+    NaiveDate,
+    String,
+    String,
+    serde_json::Value,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
 /// id, house, date, session_type, pdf_url, youtube_url
 type HeldSittingRow = (
     Uuid,
@@ -3192,38 +3206,44 @@ impl DataStore for PostgresStore {
         limit: u32,
         oldest_first: bool,
     ) -> Result<Vec<PendingSittingYoutube>> {
-        let rows = sqlx::query_as::<
-            _,
-            (
-                Uuid,
-                NaiveDate,
-                String,
-                String,
-                serde_json::Value,
-                bool,
-                bool,
-                Option<String>,
-            ),
-        >(&format!(
+        let rows: Vec<PendingYoutubeRow> = sqlx::query_as(&format!(
             r#"
-            SELECT id, date, house, session_type, raw_json,
-                   youtube_url IS NULL AS needs_link,
-                   youtube_transcript IS NULL AS needs_transcript,
-                   youtube_url
-            FROM sittings
-            WHERE (youtube_url IS NULL
-                   OR youtube_transcript IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM sitting_section_timestamps sst
-                                  WHERE sst.sitting_id = sittings.id))
-              AND trim(split_part(session_type, '·', 1)) IN ('Morning Sitting', 'Afternoon Sitting')
-              AND source = 'https://mzalendo.com'
-            ORDER BY date {}
+            WITH listed AS (
+                SELECT DISTINCT ON (ss.sitting_id)
+                       ss.sitting_id, ss.raw_metadata->>'youtube_url' AS url
+                FROM sitting_sources ss
+                JOIN data_sources ds ON ds.id = ss.data_source_id
+                WHERE ds.source_key = $2
+                  AND ss.raw_metadata->>'youtube_url' IS NOT NULL
+                ORDER BY ss.sitting_id, ss.last_seen_at DESC
+            )
+            SELECT s.id, s.date, s.house, s.session_type, s.raw_json,
+                   s.youtube_url IS NULL AS needs_link,
+                   s.youtube_transcript IS NULL AS needs_transcript,
+                   s.youtube_url,
+                   listed.url
+            FROM sittings s
+            LEFT JOIN listed ON listed.sitting_id = s.id
+            WHERE (
+                    -- A missing link is only worth a run when Parliament's
+                    -- listing offers a video to confirm.
+                    (s.youtube_url IS NULL AND listed.url IS NOT NULL)
+                 OR (s.youtube_url IS NOT NULL AND (
+                        s.youtube_transcript IS NULL
+                     OR NOT EXISTS (SELECT 1 FROM sitting_section_timestamps sst
+                                    WHERE sst.sitting_id = s.id)))
+                  )
+              AND trim(split_part(s.session_type, '·', 1)) IN ('Morning Sitting', 'Afternoon Sitting')
+              -- Streams began in 2013: the old site's sittings have none.
+              AND s.source <> 'https://info.mzalendo.com'
+            ORDER BY s.date {}
             LIMIT $1
             "#,
             if oldest_first { "ASC" } else { "DESC" },
         ))
         .persistent(false)
         .bind(limit as i32)
+        .bind(PARLIAMENT_SOURCE_KEY)
         .fetch_all(&self.pool)
         .await?;
 
@@ -3239,6 +3259,7 @@ impl DataStore for PostgresStore {
                     needs_link,
                     needs_transcript,
                     youtube_url,
+                    listed_youtube_url,
                 )| {
                     PendingSittingYoutube {
                         sitting_id,
@@ -3249,6 +3270,7 @@ impl DataStore for PostgresStore {
                         needs_link,
                         needs_transcript,
                         youtube_url,
+                        listed_youtube_url,
                     }
                 },
             )
