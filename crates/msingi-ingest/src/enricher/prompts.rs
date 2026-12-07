@@ -1,4 +1,5 @@
 use crate::{
+    prompt::render,
     store::{
         PendingBillAppearanceSummary, PendingBillJourneySummary, PendingSittingSummary,
         PendingTopicAppearanceSummary,
@@ -36,6 +37,7 @@ pub fn transcript_to_text(raw_json: &serde_json::Value) -> String {
             }
         }
     }
+
     out
 }
 
@@ -47,123 +49,85 @@ fn push_contribution(out: &mut String, c: &serde_json::Value) {
     }
 }
 
+/// One member's contributions to a bill debate or a topic.
 pub fn member_contribution_prompt(ctx: &SummaryContext, contributions_text: &str) -> String {
-    let stage_line = ctx
+    let item_type = if ctx.item_type == "bill" {
+        "Bill"
+    } else {
+        "Topic"
+    };
+    let stage = ctx
         .stage
         .as_deref()
-        .map(|s| format!("Stage: {s}\n"))
+        .map(|s| format!("Stage: {s}"))
         .unwrap_or_default();
+    let date = ctx.date.to_string();
 
-    format!(
-        "You are analysing parliamentary contributions from the Parliament of Kenya.\n\
-         \n\
-         Member: {member}\n\
-         {item_type_label}: {title}\n\
-         {stage_line}\
-         House: {house}\n\
-         Date: {date}\n\
-         \n\
-         The member's contributions during this debate:\n\
-         ---\n\
-         {text}\n\
-         ---\n\
-         \n\
-         In 2 to 3 sentences, summarise this member's position, key arguments, and any \
-         notable statements. Be factual and concise. Do not invent details.",
-        member = ctx.member_name,
-        item_type_label = if ctx.item_type == "bill" {
-            "Bill"
-        } else {
-            "Topic"
-        },
-        title = ctx.title,
-        stage_line = stage_line,
-        house = ctx.house,
-        date = ctx.date,
-        text = contributions_text,
+    render(
+        "member-contribution",
+        &[
+            ("member", &ctx.member_name),
+            ("item_type", item_type),
+            ("title", &ctx.title),
+            ("stage", &stage),
+            ("house", &ctx.house),
+            ("date", &date),
+            ("contributions", contributions_text),
+        ],
     )
 }
 
+/// One topic's appearance in a sitting, with the transcript as context.
 pub fn topic_appearance_prompt(p: &PendingTopicAppearanceSummary) -> String {
     let transcript = transcript_to_text(&p.sitting_raw_json);
+    let date = p.date.to_string();
 
-    format!(
-        "You are analysing a sitting of the Kenya Parliament.\n\
-         \n\
-         House: {house} | Date: {date} | Session: {session}\n\
-         \n\
-         Full sitting transcript:\n\
-         ---\n\
-         {transcript}\n\
-         ---\n\
-         \n\
-         Focus only on the section titled: \"{title}\"\n\
-         This is a {section_type} item.\n\
-         \n\
-         Summarise only that section in 3 to 5 sentences covering:\n\
-         - What was raised, asked, or stated\n\
-         - Key positions or responses from members or the government\n\
-         - Any notable controversy, strong reaction, or follow-up action\n\
-         - The outcome or resolution, if any\n\
-         \n\
-         Reply in markdown. If the section was procedural with no substantive discussion, say so briefly.",
-        house = p.house,
-        date = p.date,
-        session = p.session_type,
-        transcript = transcript,
-        title = p.title,
-        section_type = p.section_type,
+    render(
+        "topic-appearance",
+        &[
+            ("house", &p.house),
+            ("date", &date),
+            ("session", &p.session_type),
+            ("transcript", &transcript),
+            ("title", &p.title),
+            ("section_type", &p.section_type),
+        ],
     )
 }
 
+/// One bill's appearance in a sitting, with the transcript as context.
 pub fn bill_appearance_prompt(p: &PendingBillAppearanceSummary) -> String {
     let transcript = transcript_to_text(&p.sitting_raw_json);
-
-    let stage_line = p
+    let date = p.date.to_string();
+    let bill_number = p
+        .bill_number
+        .as_deref()
+        .map(|n| format!(" ({n})"))
+        .unwrap_or_default();
+    let stage = p
         .stage
         .as_deref()
-        .map(|s| format!("Stage: {s}\n"))
+        .map(|s| format!("Stage: {s}"))
         .unwrap_or_default();
 
-    format!(
-        "You are analysing a sitting of the Kenya Parliament.\n\
-         \n\
-         House: {house} | Date: {date} | Session: {session}\n\
-         \n\
-         Full sitting transcript:\n\
-         ---\n\
-         {transcript}\n\
-         ---\n\
-         \n\
-         Focus only on the section titled: \"{section_title}\"\n\
-         This concerns: {bill_name}{bill_number_line}\n\
-         {stage_line}\
-         \n\
-         Summarise only that section in 3 to 5 sentences covering:\n\
-         - Was the bill substantively debated or briefly mentioned/deferred?\n\
-         - Key arguments made for or against\n\
-         - Any references to public participation, petitions, or civil society input\n\
-         - Any controversies, strong opposition, or walkouts\n\
-         - The outcome for the bill in this sitting\n\
-         \n\
-         Reply in markdown. If the section was procedural with no real debate, say so briefly.",
-        house = p.house,
-        date = p.date,
-        session = p.session_type,
-        transcript = transcript,
-        section_title = p.section_title,
-        bill_name = p.bill_name,
-        bill_number_line = p
-            .bill_number
-            .as_deref()
-            .map(|n| format!(" ({n})"))
-            .unwrap_or_default(),
-        stage_line = stage_line,
+    render(
+        "bill-appearance",
+        &[
+            ("house", &p.house),
+            ("date", &date),
+            ("session", &p.session_type),
+            ("transcript", &transcript),
+            ("section_title", &p.section_title),
+            ("bill_name", &p.bill_name),
+            ("bill_number", &bill_number),
+            ("stage", &stage),
+        ],
     )
 }
 
+/// A bill's whole legislative journey, one line per sitting it appeared in.
 pub fn bill_journey_prompt(p: &PendingBillJourneySummary) -> String {
-    let mention_lines: String = p
+    let mentions: String = p
         .mentions
         .iter()
         .enumerate()
@@ -184,78 +148,146 @@ pub fn bill_journey_prompt(p: &PendingBillJourneySummary) -> String {
         })
         .collect();
 
-    let sponsor_line = p
+    let mention_count = p.mentions.len().to_string();
+    let bill_number = p
+        .bill_number
+        .as_deref()
+        .map(|n| format!("Bill number: {n}"))
+        .unwrap_or_default();
+    let year = p.year.map(|y| format!("Year: {y}")).unwrap_or_default();
+    let sponsor = p
         .sponsor
         .as_deref()
-        .map(|s| format!("Moved by: {s}\n"))
+        .map(|s| format!("Moved by: {s}"))
         .unwrap_or_default();
 
-    format!(
-        "You are summarising the full legislative journey of a Kenyan parliamentary bill.\n\
-         \n\
-         Bill: {name}\n\
-         {bill_number}\
-         {year}\
-         {sponsor}\
-         \n\
-         The bill appeared in {n} parliamentary sitting(s). Summary of each appearance:\n\
-         \n\
-         {mentions}\n\
-         Write a 3 to 4 paragraph markdown summary covering:\n\
-         1. What the bill proposes and its stated purpose\n\
-         2. How it progressed through Parliament and whether it advanced or stalled\n\
-         3. How it was received: support, opposition, political dynamics\n\
-         4. Any references to public participation, petitions, or civil society pressure\n\
-         5. Any controversies, walkouts, or politically charged moments\n\
-         6. Current status or final outcome if discernible\n\
-         \n\
-         Be specific and factual. Do not invent details.",
-        name = p.bill_name,
-        bill_number = p
-            .bill_number
-            .as_deref()
-            .map(|n| format!("Bill number: {n}\n"))
-            .unwrap_or_default(),
-        year = p.year.map(|y| format!("Year: {y}\n")).unwrap_or_default(),
-        sponsor = sponsor_line,
-        n = p.mentions.len(),
-        mentions = mention_lines,
+    render(
+        "bill-journey",
+        &[
+            ("name", &p.bill_name),
+            ("bill_number", &bill_number),
+            ("year", &year),
+            ("sponsor", &sponsor),
+            ("mention_count", &mention_count),
+            ("mentions", &mentions),
+        ],
     )
 }
 
+/// A whole sitting, with its existing non-AI summary for reference.
 pub fn sitting_prompt(p: &PendingSittingSummary) -> String {
     let transcript = transcript_to_text(&p.raw_json);
-
+    let date = p.date.to_string();
     let existing = p
         .existing_summary
         .as_deref()
         .map(|s| format!("\nExisting summary (for reference only):\n{s}\n"))
         .unwrap_or_default();
 
-    format!(
-        "You are summarising a Kenya parliamentary sitting.\n\
-         \n\
-         House: {house} | Date: {date} | Session: {session}\n\
-         {existing}\n\
-         Full transcript:\n\
-         ---\n\
-         {transcript}\n\
-         ---\n\
-         \n\
-         Write a structured markdown summary with these sections (omit any section with no activity):\n\
-         \n\
-         ## Bills and Legislation\n\
-         ## Questions and Statements\n\
-         ## Motions and Notices\n\
-         ## Key Debates and Controversies\n\
-         ## Overall Tone\n\
-         \n\
-         Be specific: name members, name bills, note outcomes and positions. \
-         Keep the total under 500 words.",
-        house = p.house,
-        date = p.date,
-        session = p.session_type,
-        existing = existing,
-        transcript = transcript,
+    render(
+        "sitting",
+        &[
+            ("house", &p.house),
+            ("date", &date),
+            ("session", &p.session_type),
+            ("existing", &existing),
+            ("transcript", &transcript),
+        ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use uuid::Uuid;
+
+    use crate::store::BillMentionContext;
+
+    fn date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 25).expect("valid date")
+    }
+
+    fn sitting_json() -> serde_json::Value {
+        serde_json::json!({ "sections": [{
+            "section_type": "Motions",
+            "contributions": [{ "speaker_name": "A Member", "content": "I rise." }],
+            "subsections": []
+        }]})
+    }
+
+    /// Rendering panics on a placeholder the caller does not supply, so every
+    /// builder is exercised: a renamed placeholder in `prompts.md` fails here,
+    /// not halfway through a nightly enrich run.
+    #[test]
+    fn every_builder_fills_its_template() {
+        let ctx = SummaryContext {
+            member_name: "A Member".into(),
+            title: "Finance Bill".into(),
+            item_type: "bill".into(),
+            stage: Some("Second Reading".into()),
+            date: date(),
+            house: "Senate".into(),
+        };
+        let member = member_contribution_prompt(&ctx, "I rise.");
+        assert!(member.contains("Stage: Second Reading"));
+        assert!(member.contains("I rise."));
+
+        let topic = topic_appearance_prompt(&PendingTopicAppearanceSummary {
+            topic_id: Uuid::nil(),
+            title: "Roads".into(),
+            section_type: "Motions".into(),
+            date: date(),
+            house: "Senate".into(),
+            session_type: "Afternoon".into(),
+            sitting_raw_json: sitting_json(),
+        });
+        assert!(topic.contains(r#"Focus only on the section titled: "Roads""#));
+
+        let bill = bill_appearance_prompt(&PendingBillAppearanceSummary {
+            bill_mention_id: Uuid::nil(),
+            bill_name: "Finance Bill".into(),
+            bill_number: Some("No. 4 of 2026".into()),
+            stage: Some("Second Reading".into()),
+            section_title: "Finance Bill".into(),
+            date: date(),
+            house: "Senate".into(),
+            session_type: "Afternoon".into(),
+            sitting_raw_json: sitting_json(),
+        });
+        assert!(bill.contains("This concerns: Finance Bill (No. 4 of 2026)"));
+
+        let journey = bill_journey_prompt(&PendingBillJourneySummary {
+            bill_id: Uuid::nil(),
+            bill_name: "Finance Bill".into(),
+            bill_number: Some("No. 4 of 2026".into()),
+            year: Some(2026),
+            sponsor: Some("A Member".into()),
+            mentions: vec![BillMentionContext {
+                date: date(),
+                house: "Senate".into(),
+                stage: Some("Second Reading".into()),
+                section_title: "Finance Bill".into(),
+                summary: None,
+                speakers_text: Some("Debated.".into()),
+            }],
+        });
+        assert!(journey.contains("Moved by: A Member"));
+        assert!(journey.contains("1. 2026-11-25 | Senate | Second Reading"));
+
+        let sitting = sitting_prompt(&PendingSittingSummary {
+            sitting_id: Uuid::nil(),
+            date: date(),
+            house: "Senate".into(),
+            session_type: "Afternoon".into(),
+            existing_summary: None,
+            raw_json: sitting_json(),
+        });
+        assert!(sitting.contains("## Bills and Legislation"));
+
+        for prompt in [member, topic, bill, journey, sitting] {
+            assert!(!prompt.contains("{{"), "a placeholder was left unfilled");
+            assert!(!prompt.contains("}}"), "a placeholder was left unfilled");
+        }
+    }
 }

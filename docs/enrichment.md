@@ -7,6 +7,7 @@ Entry points:
 - `crates/msingi-ingest/src/bin/pipeline.rs` — CLI and the per-target batch loops (`run_bill_mentions`, `run_sittings`, …)
 - `crates/msingi-ingest/src/enricher/chat_completions.rs` — `ChatCompletionsSummarizer`, the provider-agnostic LLM client
 - `crates/msingi-ingest/src/enricher/prompts.rs` — prompt builders and transcript rendering
+- `crates/msingi-ingest/prompts.md` — the prompt text itself, one `## section` per prompt
 - `crates/msingi-ingest/src/postgres.rs` — `pending_*` queries and `store_*_summary` writes
 
 ## The summarizer

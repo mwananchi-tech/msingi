@@ -15,6 +15,8 @@ use quick_xml::events::Event;
 use regex::Regex;
 use uuid::Uuid;
 
+use crate::prompt::render;
+
 /// Candidates shown to the model per subject.
 pub const MAX_CANDIDATES: usize = 20;
 
@@ -531,21 +533,17 @@ pub fn relevance_prompt(subject: &NewsSubject, candidates: &[NewsArticle]) -> St
         }
     }
 
-    format!(
-        "You are checking news coverage for Bunge Hub, a site about the Parliament of Kenya.\n\n\
-         {label}: {name}\n\
-         House: {house}\n\
-         {when}\n\
-         What happened in Parliament:\n{summary}\n\n\
-         Candidate news articles:\n{list}\n\
-         Which articles report on this specific {thing}? Keep an article only if it is mainly \
-         about this {thing}, or reports what Parliament or the government did about it. Drop \
-         articles about a different bill or issue with a similar name, the same bill from a \
-         different year, and stories that only share a few words. When unsure, drop it.\n\n\
-         Reply with only a JSON array of the article numbers to keep, such as [1, 4]. \
-         Reply [] if none fit.",
-        name = subject.name,
-        house = subject.house,
+    render(
+        "news-relevance",
+        &[
+            ("label", label),
+            ("name", &subject.name),
+            ("house", &subject.house),
+            ("when", &when),
+            ("summary", &summary),
+            ("candidates", &list),
+            ("thing", thing),
+        ],
     )
 }
 
