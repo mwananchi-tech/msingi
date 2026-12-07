@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn reads_the_national_assembly_menu() {
         let committees = parse_committee_menu(
-            &fixture("committees_national_assembly.html"),
+            &fixture("committees_national_assembly"),
             House::NationalAssembly,
             "13th-parliament",
         );
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn reads_the_senate_menu_not_the_assemblys() {
         let committees = parse_committee_menu(
-            &fixture("committees_senate.html"),
+            &fixture("committees_senate"),
             House::Senate,
             "13th-parliament",
         );
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn reads_a_national_assembly_committee_page() {
         let detail = parse_committee_page(
-            &fixture("committee_national_assembly_health.html"),
+            &fixture("committee_national_assembly_health"),
             health(House::NationalAssembly),
         );
         assert_eq!(detail.committee.node.as_deref(), Some("node/10155"));
@@ -344,10 +344,8 @@ mod tests {
 
     #[test]
     fn reads_a_senate_committee_page() {
-        let detail = parse_committee_page(
-            &fixture("committee_senate_health.html"),
-            health(House::Senate),
-        );
+        let detail =
+            parse_committee_page(&fixture("committee_senate_health"), health(House::Senate));
         assert_eq!(detail.members[0].name, "Sen. Kiplagat Jackson Mandago");
         assert_eq!(detail.members[0].role, CommitteeRole::Chairperson);
         assert!(
