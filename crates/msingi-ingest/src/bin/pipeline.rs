@@ -52,6 +52,39 @@ enum Command {
     /// already stored, without fetching anything. Use after changing
     /// extraction.
     Reextract(ReextractCmd),
+    /// Make Parliament's own PDF the transcript of each held sitting it is
+    /// attached to (run parliament-sources first). Needs no LLM.
+    ParliamentTranscripts(ParliamentTranscriptsCmd),
+}
+
+#[derive(Args)]
+struct ParliamentTranscriptsCmd {
+    /// Parliament whose sittings to read
+    #[arg(long, default_value = "13th-parliament")]
+    parliament: String,
+
+    /// Read and compare without writing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl ParliamentTranscriptsCmd {
+    async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
+            log::error!("parliament-transcripts: could not build the scraper: {e}");
+            process::exit(1);
+        });
+        match pipeline
+            .ingest_parliament_transcripts(&scraper, &self.parliament)
+            .await
+        {
+            Ok(stats) => log::info!("parliament-transcripts: {stats}"),
+            Err(error) => {
+                log::error!("parliament-transcripts failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1709,6 +1742,12 @@ async fn main() {
             cmd.run(&pipeline).await;
         }
         Command::ParliamentSources(cmd) => cmd.run(&store).await,
+        Command::ParliamentTranscripts(cmd) => {
+            let pipeline = IngestPipeline::new(scraper, store)
+                .with_dry_run(cmd.dry_run)
+                .with_metrics(NoopSink);
+            cmd.run(&pipeline).await;
+        }
         Command::Reextract(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)

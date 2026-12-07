@@ -11,6 +11,15 @@ use crate::extract::{ExtractedBillMention, ExtractedTopic};
 use crate::news::{MatchTerms, NewsArticle, NewsSubject};
 use crate::youtube::{SectionAnchor, TranscriptSegment};
 
+/// A held sitting with Parliament's PDF attached.
+#[derive(Debug, Clone)]
+pub struct ParliamentTranscriptTarget {
+    pub sitting_id: Uuid,
+    pub pdf_url: String,
+    /// The transcript held now, as stored.
+    pub held: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestionRunStatus {
     Succeeded,
@@ -83,12 +92,17 @@ impl SittingSourceIdentity {
     }
 
     pub fn from_observation(source: DataSource, source_url: &str) -> Self {
+        // A transcript read from Parliament's own PDF is the PDF's identity,
+        // the one `parliament-sources` attached to the sitting.
+        if source == DataSource::Parliament {
+            return Self::parliament_pdf(source_url);
+        }
         let source_key = match source {
-            DataSource::Current => "mzalendo-current",
+            DataSource::Current | DataSource::Parliament => "mzalendo-current",
             DataSource::Archive => "mzalendo-archive",
         };
         let base_url = match source {
-            DataSource::Current => "https://mzalendo.com",
+            DataSource::Current | DataSource::Parliament => "https://mzalendo.com",
             DataSource::Archive => "https://info.mzalendo.com",
         };
         let absolute_url =
@@ -99,7 +113,7 @@ impl SittingSourceIdentity {
             };
         let normalized_url = normalize_source_url(&absolute_url);
         let external_key = match source {
-            DataSource::Current => current_external_key(&normalized_url),
+            DataSource::Current | DataSource::Parliament => current_external_key(&normalized_url),
             DataSource::Archive => None,
         };
 
@@ -226,7 +240,10 @@ impl MemberSourceIdentity {
 
     pub fn from_observation(source: DataSource, source_url: &str) -> Self {
         let (source_key, base_url) = match source {
-            DataSource::Current => ("mzalendo-current", "https://mzalendo.com"),
+            // Members come from mzalendo only.
+            DataSource::Current | DataSource::Parliament => {
+                ("mzalendo-current", "https://mzalendo.com")
+            }
             DataSource::Archive => ("mzalendo-archive", "https://info.mzalendo.com"),
         };
         let source_url = source_url.trim();
@@ -502,6 +519,28 @@ pub trait DataStore: Send + Sync {
         topics: &[ExtractedTopic],
     ) -> Result<SittingReconciliation>;
     async fn list_ingested_sitting_sources(&self) -> Result<Vec<SittingSourceIdentity>>;
+
+    /// The other sources' identities of sittings whose transcript now comes
+    /// from Parliament's own PDF. A refresh from those sources skips them,
+    /// so the better transcript is not overwritten.
+    async fn list_parliament_transcript_sources(&self) -> Result<Vec<SittingSourceIdentity>>;
+
+    /// Every sitting of a parliament with a Parliament PDF attached: the
+    /// sitting, the PDF, and the transcript held now.
+    async fn parliament_transcript_targets(
+        &self,
+        parliament: &str,
+    ) -> Result<Vec<ParliamentTranscriptTarget>>;
+
+    /// Record that a sitting's transcript comes from Parliament's PDF when
+    /// the PDF reads the same as the transcript held. Only the source
+    /// fields of the stored transcript change, so a summary that was fresh
+    /// stays fresh.
+    async fn record_parliament_transcript(
+        &self,
+        sitting_id: Uuid,
+        sitting: &HansardSitting,
+    ) -> Result<()>;
     async fn store_sitting_embedding(&self, sitting_id: Uuid, embedding: Vec<f32>) -> Result<()>;
 
     async fn upsert_member(&self, member: &MemberRecord) -> Result<Uuid>;

@@ -17,10 +17,10 @@ use crate::{
     parliament_sources::{HeldSitting, PARLIAMENT_SOURCE_KEY, known_session},
     store::{
         BillMentionContext, DataStore, IngestionRunCompletion, MemberProfileData, MemberRecord,
-        MemberSourceIdentity, PendingBillAppearanceSummary, PendingBillJourneySummary,
-        PendingBillSummary, PendingSittingSummary, PendingSittingYoutube,
-        PendingTopicAppearanceSummary, PendingTopicSummary, SittingReconciliation,
-        SittingSourceIdentity, SpeakerRecord, normalize_member_name,
+        MemberSourceIdentity, ParliamentTranscriptTarget, PendingBillAppearanceSummary,
+        PendingBillJourneySummary, PendingBillSummary, PendingSittingSummary,
+        PendingSittingYoutube, PendingTopicAppearanceSummary, PendingTopicSummary,
+        SittingReconciliation, SittingSourceIdentity, SpeakerRecord, normalize_member_name,
     },
     youtube::{SectionAnchor, TranscriptSegment},
 };
@@ -168,6 +168,7 @@ const MIGRATIONS: &str = concat!(
 
 const UPDATE_SITTING_SQL: &str = r#"
     UPDATE sittings SET
+        source    = COALESCE($7, source),
         summary   = COALESCE($1, summary),
         sentiment = COALESCE($2, sentiment),
         pdf_url   = COALESCE($3, pdf_url),
@@ -654,6 +655,7 @@ impl PostgresStore {
                 .bind(&raw_json)
                 .bind(parliament)
                 .bind(sitting_id)
+                .bind(&source)
                 .execute(&mut **tx)
                 .await?;
             (sitting_id, Some(source_id))
@@ -1315,6 +1317,98 @@ impl DataStore for PostgresStore {
             sitting_id,
             speakers_linked,
         })
+    }
+
+    async fn list_parliament_transcript_sources(&self) -> Result<Vec<SittingSourceIdentity>> {
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT ds.source_key, ss.source_url,
+                   COALESCE(ss.normalized_url, regexp_replace(ss.source_url, '/+$', '')),
+                   ss.external_key
+            FROM sitting_sources ss
+            JOIN data_sources ds ON ds.id = ss.data_source_id
+            JOIN sittings s ON s.id = ss.sitting_id
+            WHERE ds.source_key <> $1
+              AND s.raw_json->>'source' = $2
+            "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .bind(msingi::DataSource::Parliament.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(source_key, source_url, normalized_url, external_key)| SittingSourceIdentity {
+                    source_key,
+                    source_url,
+                    normalized_url,
+                    external_key,
+                },
+            )
+            .collect())
+    }
+
+    async fn parliament_transcript_targets(
+        &self,
+        parliament: &str,
+    ) -> Result<Vec<ParliamentTranscriptTarget>> {
+        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT ON (s.id) s.id, ss.source_url, s.raw_json
+            FROM sitting_sources ss
+            JOIN data_sources ds ON ds.id = ss.data_source_id
+            JOIN sittings s ON s.id = ss.sitting_id
+            WHERE ds.source_key = $1 AND s.parliament = $2 AND s.raw_json ? 'sections'
+            ORDER BY s.id, ss.last_seen_at DESC
+            "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .bind(parliament)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(sitting_id, pdf_url, held)| ParliamentTranscriptTarget {
+                sitting_id,
+                pdf_url,
+                held,
+            })
+            .collect())
+    }
+
+    async fn record_parliament_transcript(
+        &self,
+        sitting_id: Uuid,
+        sitting: &HansardSitting,
+    ) -> Result<()> {
+        let raw_json = serde_json::to_value(sitting)?;
+        sqlx::query(
+            r#"
+            UPDATE sittings SET
+                source = $2,
+                pdf_url = $3,
+                raw_json = $4,
+                -- The words did not change, so a summary that matched the
+                -- old transcript matches this one.
+                generated_summary_input_hash = CASE
+                    WHEN generated_summary_input_hash = md5(raw_json::text)
+                    THEN md5($4::jsonb::text)
+                    ELSE generated_summary_input_hash
+                END
+            WHERE id = $1
+            "#,
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .bind(sitting.source.to_string())
+        .bind(sitting.pdf_url.as_deref())
+        .bind(&raw_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn list_ingested_sitting_sources(&self) -> Result<Vec<SittingSourceIdentity>> {

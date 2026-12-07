@@ -418,7 +418,23 @@ fn clean_markdown_line(line: &str) -> String {
         .replace('*', "")
 }
 
+/// A bill's number printed after its name in a heading, in the House's
+/// mixed case: "THE ELECTIONS (AMENDMENT) (NO. 2) BILL (Senate Bill No. 29 of
+/// 2024)".
+static HEADING_BILL_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?P<name>.*\bBILLS?),?\s*\((?:National\s+Assembly|Senate)\s+Bills?\s+No\.?\s*\d+\s+of\s+\d{4}\)$",
+    )
+    .expect("valid heading bill number regex")
+});
+
 fn is_heading(text: &str) -> bool {
+    // The number after a bill's name is printed in mixed case; the name
+    // decides.
+    if let Some(captures) = HEADING_BILL_NUMBER_RE.captures(text.trim()) {
+        let name = &captures["name"];
+        return (name.ends_with("BILL") || name.ends_with("BILLS")) && is_heading(name);
+    }
     let letters: Vec<char> = text.chars().filter(|value| value.is_alphabetic()).collect();
     if letters.len() < 3
         || letters.iter().any(|value| value.is_lowercase())
@@ -875,6 +891,24 @@ Petition.
         ] {
             assert!(speakers.contains(speaker), "missing {speaker}");
         }
+    }
+
+    #[test]
+    fn a_bill_heading_may_print_its_number_in_mixed_case() {
+        assert!(is_heading(
+            "THE ELECTIONS (AMENDMENT) (NO. 2) BILL (Senate Bill No. 29 of 2024)"
+        ));
+        assert!(is_heading(
+            "CONSIDERATION OF REPORT ON SENATE AMENDMENTS TO THE ELECTIONS (AMENDMENT) (NO. 2) BILL (Senate Bill No. 29 of 2024)"
+        ));
+        assert!(is_heading(
+            "THE PLANT PROTECTION BILL, (National Assembly Bills No.28 of 2025)"
+        ));
+        // Speech that names a bill and its number stays speech.
+        assert!(!is_heading(
+            "I beg to move the Elections (Amendment) (No. 2) Bill (Senate Bill No. 29 of 2024)"
+        ));
+        assert!(!is_heading("the Bill (Senate Bill No. 29 of 2024)"));
     }
 
     #[test]

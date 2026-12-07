@@ -106,6 +106,7 @@ pub(crate) fn sitting_url(source: DataSource, input: &str) -> String {
         return input.to_string();
     }
     match source {
+        DataSource::Parliament => input.to_string(),
         DataSource::Archive if input.starts_with('/') => format!("{ARCHIVE_BASE}{input}"),
         DataSource::Archive => format!(
             "{ARCHIVE_BASE}{ARCHIVE_SITTING_PATH}{}",

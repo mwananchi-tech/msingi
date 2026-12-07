@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -219,6 +220,26 @@ impl<S: DataStore> IngestPipeline<S> {
             }
         };
 
+        // A refresh never takes a sitting back from Parliament's PDF.
+        let parliament_held = if self.refresh_existing {
+            match self.store.list_parliament_transcript_sources().await {
+                Ok(sources) => sources,
+                Err(error) => {
+                    for (_, run_id, _) in &runs {
+                        self.store
+                            .finish_ingestion_run(
+                                *run_id,
+                                &failed_before_discovery(&error.to_string()),
+                            )
+                            .await?;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let mut actionable = Vec::new();
         for listing in listings {
             let source_key = source_key(listing.source);
@@ -230,7 +251,9 @@ impl<S: DataStore> IngestPipeline<S> {
             accumulator.discovered += 1;
             if listing.kind == HansardListingKind::ExternalPdf {
                 accumulator.record_unsupported(&listing);
-            } else if !self.refresh_existing && is_ingested_listing(&listing, &ingested_sources) {
+            } else if (!self.refresh_existing && is_ingested_listing(&listing, &ingested_sources))
+                || is_ingested_listing(&listing, &parliament_held)
+            {
                 accumulator.record_already_ingested();
             } else {
                 actionable.push(listing);
@@ -522,6 +545,127 @@ impl<S: DataStore> IngestPipeline<S> {
             });
         }
         Ok(ended)
+    }
+
+    /// Make Parliament's own PDF the transcript of every held sitting it is
+    /// attached to (#132).
+    ///
+    /// For each attached sitting the PDF is read and checked against the
+    /// held House and date. What only the other source has is carried over:
+    /// the session label, the page summary and the speakers' profile links.
+    /// When the PDF reads the same as the held transcript, only the source is
+    /// recorded, so summaries stay fresh. When it differs, the sitting is
+    /// reconciled like any ingest. Sittings already read from Parliament are
+    /// left alone.
+    pub async fn ingest_parliament_transcripts<T>(
+        &self,
+        source: &T,
+        parliament: &str,
+    ) -> Result<ParliamentTranscriptStats>
+    where
+        T: msingi::source::TranscriptSource + ?Sized,
+    {
+        let run_id = self
+            .store
+            .start_ingestion_run(
+                crate::parliament_sources::PARLIAMENT_SOURCE_KEY,
+                serde_json::json!({
+                    "operation": "parliament_transcripts",
+                    "parliament": parliament,
+                    "dry_run": self.dry_run,
+                }),
+            )
+            .await?;
+        let targets = match self.store.parliament_transcript_targets(parliament).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.store
+                    .finish_ingestion_run(run_id, &failed_before_discovery(&error.to_string()))
+                    .await?;
+                return Err(error);
+            }
+        };
+        let mut run = RunAccumulator {
+            discovered: targets.len() as u64,
+            ..Default::default()
+        };
+        let mut stats = ParliamentTranscriptStats::default();
+        for target in targets {
+            let held: HansardSitting = match serde_json::from_value(target.held) {
+                Ok(held) => held,
+                Err(error) => {
+                    run.record_failure(&target.pdf_url, "parse_stored", &error);
+                    continue;
+                }
+            };
+            if held.source == DataSource::Parliament {
+                stats.already += 1;
+                run.record_already_ingested();
+                continue;
+            }
+            let mut sitting = match source.transcript(&target.pdf_url).await {
+                Ok(sitting) => sitting,
+                Err(error) => {
+                    run.record_failure(&target.pdf_url, "fetch_or_parse", &error);
+                    continue;
+                }
+            };
+            if sitting.house != held.house || sitting.date != held.date {
+                let mismatch = format!(
+                    "PDF records {} {}, the sitting is {} {}",
+                    sitting.house, sitting.date, held.house, held.date
+                );
+                run.record_failure(&target.pdf_url, "validate", &mismatch);
+                continue;
+            }
+            carry_over(&mut sitting, &held);
+            if !same_transcript(&sitting, &held) {
+                log::info!(
+                    "parliament transcript differs for {} {} {}: {} speeches and {} words in the PDF, {} and {} held",
+                    sitting.house,
+                    sitting.date,
+                    sitting.session_type,
+                    contributions(&sitting).count(),
+                    words(&sitting),
+                    contributions(&held).count(),
+                    words(&held),
+                );
+            }
+            if self.dry_run {
+                if same_transcript(&sitting, &held) {
+                    stats.same += 1;
+                } else {
+                    stats.replaced += 1;
+                }
+                run.succeeded += 1;
+                continue;
+            }
+            let stored = if same_transcript(&sitting, &held) {
+                stats.same += 1;
+                self.store
+                    .record_parliament_transcript(target.sitting_id, &sitting)
+                    .await
+            } else {
+                stats.replaced += 1;
+                self.ingest_sitting(sitting, parliament).await.map(|_| ())
+            };
+            match stored {
+                Ok(()) => run.succeeded += 1,
+                Err(error) => run.record_failure(&target.pdf_url, "store", &error),
+            }
+        }
+        stats.failed = run.failed;
+        let incomplete = run.is_incomplete();
+        self.store
+            .finish_ingestion_run(run_id, &run.completion())
+            .await?;
+        if incomplete {
+            return Err(crate::IngestError::Incomplete {
+                operation: "parliament transcripts".to_owned(),
+                details: format!("{} sitting(s) failed", run.failed),
+            });
+        }
+        Ok(stats)
     }
 
     /// Rebuild the speakers, bill mentions and topics of stored sittings
@@ -1007,6 +1151,86 @@ const DOCUMENT_REFRESH_DAYS: i64 = 30;
 /// change less often than stages, so the check is cheap and infrequent.
 const NAME_REFRESH_DAYS: i64 = 30;
 
+/// What `ingest_parliament_transcripts` did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParliamentTranscriptStats {
+    /// The PDF read the same as the held transcript; only the source changed.
+    pub same: u64,
+    /// The PDF's transcript replaced a different held one.
+    pub replaced: u64,
+    /// Already read from Parliament.
+    pub already: u64,
+    pub failed: u64,
+}
+
+impl std::fmt::Display for ParliamentTranscriptStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "same={} replaced={} already={} failed={}",
+            self.same, self.replaced, self.already, self.failed
+        )
+    }
+}
+
+/// Give a transcript read from Parliament's PDF what only the held one
+/// has: the session label the listing gave, the page summary, and the
+/// speakers' profile links from mzalendo's page.
+fn carry_over(sitting: &mut HansardSitting, held: &HansardSitting) {
+    if !held.session_type.trim().is_empty() {
+        sitting.session_type = held.session_type.clone();
+    }
+    if sitting.summary.is_none() {
+        sitting.summary = held.summary.clone();
+    }
+    if sitting.sentiment.is_none() {
+        sitting.sentiment = held.sentiment.clone();
+    }
+    let mut links: HashMap<&str, &str> = HashMap::new();
+    for contribution in contributions(held) {
+        if let Some(url) = contribution.speaker_url.as_deref() {
+            links
+                .entry(contribution.speaker_name.as_str())
+                .or_insert(url);
+        }
+    }
+    for section in &mut sitting.sections {
+        let subsections = section
+            .subsections
+            .iter_mut()
+            .flat_map(|subsection| subsection.contributions.iter_mut());
+        for contribution in section.contributions.iter_mut().chain(subsections) {
+            if contribution.speaker_url.is_none()
+                && let Some(url) = links.get(contribution.speaker_name.as_str())
+            {
+                contribution.speaker_url = Some((*url).to_owned());
+            }
+        }
+    }
+}
+
+fn contributions(sitting: &HansardSitting) -> impl Iterator<Item = &msingi::Contribution> {
+    sitting.sections.iter().flat_map(|section| {
+        section.contributions.iter().chain(
+            section
+                .subsections
+                .iter()
+                .flat_map(|subsection| subsection.contributions.iter()),
+        )
+    })
+}
+
+fn words(sitting: &HansardSitting) -> usize {
+    contributions(sitting)
+        .map(|contribution| contribution.content.split_whitespace().count())
+        .sum()
+}
+
+/// Whether two transcripts say the same thing, section by section.
+fn same_transcript(a: &HansardSitting, b: &HansardSitting) -> bool {
+    serde_json::to_value(&a.sections).ok() == serde_json::to_value(&b.sections).ok()
+}
+
 #[derive(Debug, Default)]
 struct RunAccumulator {
     discovered: u64,
@@ -1126,6 +1350,7 @@ fn source_key(source: DataSource) -> &'static str {
     match source {
         DataSource::Current => "mzalendo-current",
         DataSource::Archive => "mzalendo-archive",
+        DataSource::Parliament => crate::parliament_sources::PARLIAMENT_SOURCE_KEY,
     }
 }
 
@@ -1210,9 +1435,12 @@ fn normalise_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
-    use msingi::{DataSource, HansardListing, HansardListingKind, House};
+    use msingi::{DataSource, HansardListing, HansardListingKind, HansardSitting, House};
 
-    use super::{RunAccumulator, SittingSourceIdentity, filter_ingested_listings};
+    use super::{
+        RunAccumulator, SittingSourceIdentity, carry_over, filter_ingested_listings,
+        same_transcript,
+    };
 
     fn listing(source: DataSource, url: &str) -> HansardListing {
         HansardListing {
@@ -1262,6 +1490,59 @@ mod tests {
         )];
 
         assert_eq!(filter_ingested_listings(listings, &ingested).len(), 1);
+    }
+
+    fn pdf_sitting(sections: serde_json::Value) -> HansardSitting {
+        serde_json::from_value(serde_json::json!({
+            "house": "national_assembly",
+            "date": "2026-10-22",
+            "url": "https://www.parliament.go.ke/sites/default/files/2026-10/x.pdf",
+            "session_type": "",
+            "sections": sections,
+            "source": "https://www.parliament.go.ke",
+            "day_of_week": null, "start_time": null, "end_time": null,
+            "parliament_number": null, "session_number": null,
+            "speaker_in_chair": null, "summary": null, "sentiment": null,
+            "pdf_url": null
+        }))
+        .expect("valid sitting")
+    }
+
+    fn one_speech(url: Option<&str>) -> serde_json::Value {
+        serde_json::json!([{
+            "section_type": "BILLS",
+            "subsections": [{"title": "THE X BILL", "contributions": [{
+                "speaker_name": "Hon. Junet Mohamed (Suna East, ODM)",
+                "speaker_role": null,
+                "speaker_url": url,
+                "content": "I beg to move.",
+                "procedural_notes": []
+            }]}],
+            "contributions": []
+        }])
+    }
+
+    #[test]
+    fn parliament_transcripts_keep_what_only_mzalendo_has() {
+        let mut held = pdf_sitting(one_speech(Some("/mps-performance/x/junet-mohamed/")));
+        held.source = DataSource::Current;
+        held.session_type = "Afternoon Sitting".to_owned();
+        held.summary = Some("page summary".to_owned());
+        let mut from_pdf = pdf_sitting(one_speech(None));
+        carry_over(&mut from_pdf, &held);
+        assert_eq!(from_pdf.session_type, "Afternoon Sitting");
+        assert_eq!(from_pdf.summary.as_deref(), Some("page summary"));
+        assert_eq!(from_pdf.source, DataSource::Parliament);
+        // With the links carried over, the two transcripts are the same.
+        assert!(same_transcript(&from_pdf, &held));
+    }
+
+    #[test]
+    fn a_different_pdf_transcript_is_not_the_same() {
+        let held = pdf_sitting(one_speech(None));
+        let mut from_pdf = pdf_sitting(one_speech(None));
+        from_pdf.sections[0].subsections[0].contributions[0].content = "I second.".to_owned();
+        assert!(!same_transcript(&from_pdf, &held));
     }
 
     #[test]

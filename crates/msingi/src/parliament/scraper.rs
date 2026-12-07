@@ -15,6 +15,7 @@ use super::types::{
     CommitteeDetail, ParliamentCommittee, ParliamentHansardCrawl, ParliamentHansardListing,
     SkippedHansardReason, SkippedHansardRow,
 };
+use crate::HansardSitting;
 use crate::hansard_pdf::HansardPdfCover;
 use crate::types::House;
 use std::future::Future;
@@ -125,9 +126,8 @@ impl WebScraper {
 }
 
 impl WebScraper {
-    /// Read the house, date and start time printed on a Hansard PDF's first
-    /// page. Only PDFs on Parliament's own sites are read.
-    pub async fn fetch_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
+    /// Download a Hansard PDF from Parliament's own sites, at most 50 MB.
+    async fn get_pdf(&self, pdf_url: &str) -> Result<Vec<u8>, ScraperError> {
         const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
         let is_parliament = |url: &reqwest::Url| {
             url.scheme() == "https"
@@ -142,7 +142,6 @@ impl WebScraper {
         if !is_parliament(&parsed) {
             return Err(ScraperError::NotParliamentPdf(pdf_url.to_owned()));
         }
-        log::info!("Fetching Hansard PDF cover: {pdf_url}");
         let response = self.client.get(parsed).send().await?.error_for_status()?;
         if !is_parliament(response.url()) {
             return Err(ScraperError::NotParliamentPdf(response.url().to_string()));
@@ -157,8 +156,28 @@ impl WebScraper {
         if bytes.len() > MAX_PDF_BYTES {
             return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
         }
-        let text = crate::hansard_pdf::extract_text(bytes.to_vec()).await?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Read the house, date and start time printed on a Hansard PDF's first
+    /// page. Only PDFs on Parliament's own sites are read.
+    pub async fn fetch_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
+        log::info!("Fetching Hansard PDF cover: {pdf_url}");
+        let text = crate::hansard_pdf::extract_text(self.get_pdf(pdf_url).await?).await?;
         Ok(crate::hansard_pdf::parse_cover(&text)?)
+    }
+
+    /// A sitting's full transcript from Parliament's own Hansard PDF. The
+    /// PDF carries no profile links or page summary; those come from the
+    /// sitting's other sources.
+    pub async fn fetch_transcript(&self, pdf_url: &str) -> Result<HansardSitting, ScraperError> {
+        log::info!("Fetching Hansard PDF: {pdf_url}");
+        let text = crate::hansard_pdf::extract_text(self.get_pdf(pdf_url).await?).await?;
+        let sitting = crate::hansard_pdf::parse_sitting(&text, pdf_url)?;
+        Ok(HansardSitting::from_parliament_pdf(
+            sitting,
+            pdf_url.to_owned(),
+        ))
     }
 
     async fn get_page(&self, url: &str) -> Result<String, ScraperError> {

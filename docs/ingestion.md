@@ -49,6 +49,21 @@ Each attached sitting that has no video also gets the one its listing row links,
 
 Anything else is reported, not guessed: unmatched PDFs (with held sittings within three days that Parliament does not date, in case the two sources date a sitting differently), ambiguous days (two held sittings with the same session, such as mzalendo's duplicate documents), session conflicts, unreadable covers, and held days Parliament does not list. The run is audited in `ingestion_runs` under `parliament-go-ke` and is `partial` while any PDF is left unattached, with the details in `error_metadata`.
 
+### Transcripts from Parliament's PDFs (`parliament-transcripts`)
+
+`msingi-pipeline parliament-transcripts --parliament 13th-parliament [--dry-run]` makes Parliament's own PDF the transcript of every held sitting `parliament-sources` attached it to (#132). mzalendo's transcripts come from the same PDFs re-hosted, so most read the same; Parliament's copy is the authority when they differ (mzalendo sometimes serves a different sitting's PDF, and Parliament re-uploads corrected editions).
+
+For each attached sitting:
+
+1. The PDF is read and must record the sitting's House and date, or the sitting is left alone and the run fails closed.
+2. What only mzalendo's page has is carried over: the session label, the page summary, and the speakers' profile links (by printed name).
+3. If the transcript then reads the same as the one held, only the source is recorded (`raw_json.source`, `url`, `pdf_url`, `sittings.source`). A sitting summary that matched the old transcript is kept fresh, since the words did not change.
+4. If it differs, the sitting is reconciled like any ingest: derived rows are replaced, and changed summaries go stale. The run logs each such sitting with its speech and word counts.
+
+A sitting already read from Parliament is skipped, and `ingest --refresh-existing` from mzalendo skips it too, so a refresh never takes a transcript back. The run is recorded under `parliament-go-ke` with `operation = "parliament_transcripts"`.
+
+On the September to October 2026 test database: 35 attached sittings, 34 read the same, and NA 22 October differed. Parliament's corrected edition fixes spellings ("Funyula"), joins split headings, and, with the heading fix below, yields 5 bill mentions where mzalendo's copy gave 1.
+
 ### Re-extracting stored sittings (`reextract`)
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.

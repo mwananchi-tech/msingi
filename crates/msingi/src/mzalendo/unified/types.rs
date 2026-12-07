@@ -38,6 +38,8 @@ pub use crate::types::House;
 pub enum DataSource {
     Archive,
     Current,
+    /// Parliament's own Hansard PDF on parliament.go.ke.
+    Parliament,
 }
 
 impl Display for DataSource {
@@ -45,6 +47,7 @@ impl Display for DataSource {
         match self {
             DataSource::Archive => write!(f, "{}", crate::mzalendo::archive::BASE_URL),
             DataSource::Current => write!(f, "{}", crate::mzalendo::current::BASE_URL),
+            DataSource::Parliament => write!(f, "{}", crate::parliament::BASE_URL),
         }
     }
 }
@@ -61,13 +64,16 @@ impl<'de> serde::Deserialize<'de> for DataSource {
         match s.as_str() {
             "archive" | "https://info.mzalendo.com" => Ok(DataSource::Archive),
             "current" | "https://mzalendo.com" => Ok(DataSource::Current),
+            "parliament" | "https://www.parliament.go.ke" => Ok(DataSource::Parliament),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &[
                     "archive",
                     "current",
+                    "parliament",
                     "https://info.mzalendo.com",
                     "https://mzalendo.com",
+                    "https://www.parliament.go.ke",
                 ],
             )),
         }
@@ -186,6 +192,17 @@ impl HansardSitting {
             sentiment: None,
             pdf_url: None,
         }
+    }
+
+    /// A sitting read from Parliament's own Hansard PDF.
+    pub(crate) fn from_parliament_pdf(
+        sitting: crate::mzalendo::current::types::HansardSitting,
+        pdf_url: String,
+    ) -> Self {
+        let mut sitting = Self::from_current(sitting, pdf_url.clone());
+        sitting.source = DataSource::Parliament;
+        sitting.pdf_url = Some(pdf_url);
+        sitting
     }
 
     pub(crate) fn from_current(

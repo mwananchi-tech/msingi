@@ -173,7 +173,10 @@ impl HansardScraper {
                 let sitting = self.archive.fetch_hansard_sitting(&url, false).await?;
                 Ok(HansardSitting::from_archive(sitting, url))
             }
-            DataSource::Current => {
+            // `sitting_source` never answers Parliament: its PDFs are read by
+            // `ParliamentScraper`. A Parliament URL given here goes to the
+            // current site's reader, which accepts Parliament's PDF hosts.
+            DataSource::Current | DataSource::Parliament => {
                 let sitting = self.current.fetch_hansard_sitting(&url).await?;
                 Ok(HansardSitting::from_current(sitting, url))
             }
