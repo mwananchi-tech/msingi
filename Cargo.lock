@@ -2130,6 +2130,7 @@ dependencies = [
 name = "msingi"
 version = "1.0.0-beta.7"
 dependencies = [
+ "async-trait",
  "chrono",
  "futures",
  "log",

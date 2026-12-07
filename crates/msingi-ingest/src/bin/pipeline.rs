@@ -110,7 +110,7 @@ enum HouseArg {
 }
 
 impl ParliamentSourcesCmd {
-    async fn run(&self, scraper: &HansardScraper, store: &PostgresStore) {
+    async fn run(&self, store: &PostgresStore) {
         use msingi::House;
         use msingi_ingest::parliament_sources::{PARLIAMENT_SOURCE_KEY, attach_parliament_pdfs};
         use msingi_ingest::store::{IngestionRunCompletion, IngestionRunStatus};
@@ -120,6 +120,11 @@ impl ParliamentSourcesCmd {
             Some(HouseArg::Senate) => vec![House::Senate],
             None => vec![House::NationalAssembly, House::Senate],
         };
+        let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
+            log::error!("parliament-sources: could not build the scraper: {e}");
+            process::exit(1);
+        });
+        let scraper = &scraper;
         let run_id = store
             .start_ingestion_run(
                 PARLIAMENT_SOURCE_KEY,
@@ -1703,7 +1708,7 @@ async fn main() {
             };
             cmd.run(&pipeline).await;
         }
-        Command::ParliamentSources(cmd) => cmd.run(&scraper, &store).await,
+        Command::ParliamentSources(cmd) => cmd.run(&store).await,
         Command::Reextract(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)

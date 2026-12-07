@@ -14,9 +14,9 @@ use chrono::NaiveDate;
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 
-use super::BASE_URL;
 use super::listing::percent_decode;
-use super::types::{
+use crate::parliament::BASE_URL;
+use crate::parliament::types::{
     CommitteeDetail, CommitteeMember, CommitteeReport, CommitteeRole, ParliamentCommittee,
 };
 use crate::types::House;
@@ -64,7 +64,7 @@ static NODE_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?(node/\d+)$").expect("invalid node path regex"));
 
 /// The path of a House's committee menu page.
-pub(super) fn menu_path(house: House) -> &'static str {
+pub(in crate::parliament) fn menu_path(house: House) -> &'static str {
     match house {
         House::NationalAssembly => "/the-national-assembly/committees",
         House::Senate => "/the-senate/committees/senate-committees",
@@ -89,7 +89,7 @@ fn text(element: ElementRef<'_>) -> String {
 }
 
 /// Every committee a House's menu lists, in menu order, each once.
-pub(super) fn parse_committee_menu(
+pub(in crate::parliament) fn parse_committee_menu(
     html: &str,
     house: House,
     parliament: &str,
@@ -146,7 +146,10 @@ pub(super) fn parse_committee_menu(
 
 /// The members and reports on a committee's page. A page without the
 /// committee fields gives none of either.
-pub(super) fn parse_committee_page(html: &str, committee: ParliamentCommittee) -> CommitteeDetail {
+pub(in crate::parliament) fn parse_committee_page(
+    html: &str,
+    committee: ParliamentCommittee,
+) -> CommitteeDetail {
     let document = Html::parse_document(html);
     let mut committee = committee;
     if committee.node.is_none() {

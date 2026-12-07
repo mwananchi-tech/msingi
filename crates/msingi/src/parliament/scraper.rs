@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use super::committees::{menu_path, parse_committee_menu, parse_committee_page};
-use super::listing::{FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows};
-use super::repository::{
+use super::parser::committees::{menu_path, parse_committee_menu, parse_committee_page};
+use super::parser::listing::{
+    FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows,
+};
+use super::parser::repository::{
     MIN_PAGE_SIZE, PAGE_SIZE, REQUEST_TIMEOUT, RepositoryPage, merge_pages, parse_search_page,
     search_url,
 };
@@ -13,6 +15,7 @@ use super::types::{
     CommitteeDetail, ParliamentCommittee, ParliamentHansardCrawl, ParliamentHansardListing,
     SkippedHansardReason, SkippedHansardRow,
 };
+use crate::hansard_pdf::HansardPdfCover;
 use crate::types::House;
 use std::future::Future;
 use std::pin::Pin;
@@ -39,6 +42,12 @@ pub enum ScraperError {
         "parliament.go.ke shows only the sitting Parliament's committees ({current}), not the {asked}'s"
     )]
     NotCurrentParliament { asked: String, current: String },
+    #[error("Not a Parliament PDF: {0}")]
+    NotParliamentPdf(String),
+    #[error("PDF is larger than {0} bytes")]
+    PdfTooLarge(usize),
+    #[error(transparent)]
+    Pdf(#[from] crate::hansard_pdf::PdfError),
     #[error("Unexpected Hansard repository response: {0}")]
     InvalidResponse(String),
 }
@@ -116,6 +125,42 @@ impl WebScraper {
 }
 
 impl WebScraper {
+    /// Read the house, date and start time printed on a Hansard PDF's first
+    /// page. Only PDFs on Parliament's own sites are read.
+    pub async fn fetch_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
+        const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
+        let is_parliament = |url: &reqwest::Url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| {
+                    ["parliament.go.ke", "senate.go.ke"]
+                        .iter()
+                        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+                })
+        };
+        let parsed = reqwest::Url::parse(pdf_url)
+            .map_err(|_| ScraperError::NotParliamentPdf(pdf_url.to_owned()))?;
+        if !is_parliament(&parsed) {
+            return Err(ScraperError::NotParliamentPdf(pdf_url.to_owned()));
+        }
+        log::info!("Fetching Hansard PDF cover: {pdf_url}");
+        let response = self.client.get(parsed).send().await?.error_for_status()?;
+        if !is_parliament(response.url()) {
+            return Err(ScraperError::NotParliamentPdf(response.url().to_string()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_PDF_BYTES as u64)
+        {
+            return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
+        }
+        let bytes = response.bytes().await?;
+        if bytes.len() > MAX_PDF_BYTES {
+            return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
+        }
+        let text = crate::hansard_pdf::extract_text(bytes.to_vec()).await?;
+        Ok(crate::hansard_pdf::parse_cover(&text)?)
+    }
+
     async fn get_page(&self, url: &str) -> Result<String, ScraperError> {
         Ok(self
             .client

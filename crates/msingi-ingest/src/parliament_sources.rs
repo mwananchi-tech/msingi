@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use msingi::dates::month_number;
-use msingi::{HansardScraper, House, ParliamentHansardListing, SkippedHansardRow};
+use msingi::source::HansardPdfSource;
+use msingi::{House, ParliamentHansardListing, SkippedHansardRow};
 use regex::Regex;
 use serde::Serialize;
 use uuid::Uuid;
@@ -482,8 +483,8 @@ impl ParliamentSourcesReport {
 /// Crawl Parliament's Hansard listings for `houses` in `parliament` and
 /// attach each PDF to the sitting it records. A dry run reports the same
 /// outcomes without attaching anything.
-pub async fn attach_parliament_pdfs(
-    scraper: &HansardScraper,
+pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
+    scraper: &S,
     store: &PostgresStore,
     parliament: &str,
     houses: &[House],
@@ -511,7 +512,7 @@ pub async fn attach_parliament_pdfs(
     };
     let mut listings = Vec::new();
     for &house in houses {
-        let crawl = scraper.list_parliament_hansards(house, parliament).await?;
+        let crawl = scraper.hansard_pdfs(house, parliament).await?;
         log::info!(
             "parliament-sources: {house}: {} PDF(s) listed, {} row(s) skipped",
             crawl.listings.len(),
@@ -562,7 +563,7 @@ pub async fn attach_parliament_pdfs(
                 tokio::time::sleep(COVER_INTERVAL).await;
             }
             covers_read += 1;
-            let cover = match scraper.read_pdf_cover(&listing.pdf_url).await {
+            let cover = match scraper.pdf_cover(&listing.pdf_url).await {
                 Ok(cover) => cover,
                 Err(error) => {
                     log::warn!("parliament-sources: {}: {error}", listing.file_name);
