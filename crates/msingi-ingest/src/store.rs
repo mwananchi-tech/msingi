@@ -84,12 +84,12 @@ impl SittingSourceIdentity {
 
     pub fn from_observation(source: DataSource, source_url: &str) -> Self {
         let source_key = match source {
-            DataSource::Current => "mzalendo-current",
-            DataSource::Archive => "mzalendo-archive",
+            DataSource::MzalendoCurrent => "mzalendo-current",
+            DataSource::MzalendoArchive => "mzalendo-archive",
         };
         let base_url = match source {
-            DataSource::Current => "https://mzalendo.com",
-            DataSource::Archive => "https://info.mzalendo.com",
+            DataSource::MzalendoCurrent => "https://mzalendo.com",
+            DataSource::MzalendoArchive => "https://info.mzalendo.com",
         };
         let absolute_url =
             if source_url.starts_with("http://") || source_url.starts_with("https://") {
@@ -99,8 +99,8 @@ impl SittingSourceIdentity {
             };
         let normalized_url = normalize_source_url(&absolute_url);
         let external_key = match source {
-            DataSource::Current => current_external_key(&normalized_url),
-            DataSource::Archive => None,
+            DataSource::MzalendoCurrent => current_external_key(&normalized_url),
+            DataSource::MzalendoArchive => None,
         };
 
         Self {
@@ -226,8 +226,8 @@ impl MemberSourceIdentity {
 
     pub fn from_observation(source: DataSource, source_url: &str) -> Self {
         let (source_key, base_url) = match source {
-            DataSource::Current => ("mzalendo-current", "https://mzalendo.com"),
-            DataSource::Archive => ("mzalendo-archive", "https://info.mzalendo.com"),
+            DataSource::MzalendoCurrent => ("mzalendo-current", "https://mzalendo.com"),
+            DataSource::MzalendoArchive => ("mzalendo-archive", "https://info.mzalendo.com"),
         };
         let source_url = source_url.trim();
         let absolute_url =
@@ -758,11 +758,11 @@ mod tests {
     #[test]
     fn current_old_slug_and_document_url_share_external_key() {
         let old = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "https://mzalendo.com/democracy-tools/hansard/thursday-12th-february-2026-afternoon-sitting-2438/",
         );
         let redesigned = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/democracy-tools/hansard/document/2438/",
         );
 
@@ -774,7 +774,7 @@ mod tests {
     #[test]
     fn source_url_normalization_qualifies_paths_and_removes_non_identity_parts() {
         let identity = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/democracy-tools/hansard/document/3096/?download=1#transcript",
         );
 
@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn archive_timestamp_is_not_an_external_key() {
         let identity = SittingSourceIdentity::from_observation(
-            DataSource::Archive,
+            DataSource::MzalendoArchive,
             "https://info.mzalendo.com/hansard/sitting/national_assembly/2025-07-01-14-30-00/",
         );
 
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn unrelated_current_numeric_suffix_is_not_an_external_key() {
         let identity = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "https://mzalendo.com/person/member-2438/",
         );
 
@@ -821,7 +821,7 @@ mod tests {
             "/democracy-tools/hansard/document/",
             "/democracy-tools/hansard/not-a-sitting/",
         ] {
-            let identity = SittingSourceIdentity::from_observation(DataSource::Current, url);
+            let identity = SittingSourceIdentity::from_observation(DataSource::MzalendoCurrent, url);
             assert_eq!(identity.external_key, None, "unexpected key for {url}");
         }
     }
@@ -829,11 +829,11 @@ mod tests {
     #[test]
     fn current_member_relative_and_absolute_urls_share_identity() {
         let relative = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/mps-performance/national-assembly/13th-parliament/example-member/",
         );
         let absolute = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "http://www.mzalendo.com/mps-performance/national-assembly/13th-parliament/example-member?tab=activity#top",
         );
 
@@ -846,9 +846,9 @@ mod tests {
     #[test]
     fn current_member_profile_routes_share_external_key() {
         let legacy =
-            MemberSourceIdentity::from_observation(DataSource::Current, "/person/example-member/");
+            MemberSourceIdentity::from_observation(DataSource::MzalendoCurrent, "/person/example-member/");
         let current = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/mps-performance/national-assembly/13th-parliament/example-member/",
         );
 
@@ -859,9 +859,9 @@ mod tests {
     #[test]
     fn archive_member_relative_and_absolute_urls_share_identity() {
         let relative =
-            MemberSourceIdentity::from_observation(DataSource::Archive, "/person/example-member/");
+            MemberSourceIdentity::from_observation(DataSource::MzalendoArchive, "/person/example-member/");
         let absolute = MemberSourceIdentity::from_observation(
-            DataSource::Archive,
+            DataSource::MzalendoArchive,
             "https://info.mzalendo.com/person/example-member/?ref=list",
         );
 
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn unrelated_member_url_has_no_external_key() {
         let identity = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/organizations/example-member/",
         );
 

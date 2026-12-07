@@ -170,11 +170,11 @@ impl HansardScraper {
         let source = slug::sitting_source(url_or_slug);
         let url = slug::sitting_url(source, url_or_slug);
         match source {
-            DataSource::Archive => {
+            DataSource::MzalendoArchive => {
                 let sitting = self.archive.fetch_hansard_sitting(&url, false).await?;
                 Ok(HansardSitting::from_archive(sitting, url))
             }
-            DataSource::Current => {
+            DataSource::MzalendoCurrent => {
                 let sitting = self.current.fetch_hansard_sitting(&url).await?;
                 Ok(HansardSitting::from_current(sitting, url))
             }

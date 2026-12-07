@@ -881,8 +881,8 @@ impl PostgresStore {
         let mut candidates: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
         for (speaker_id, name, source_key, url) in observations {
             let source = match source_key.as_str() {
-                "mzalendo-current" => msingi::DataSource::Current,
-                "mzalendo-archive" => msingi::DataSource::Archive,
+                "mzalendo-current" => msingi::DataSource::MzalendoCurrent,
+                "mzalendo-archive" => msingi::DataSource::MzalendoArchive,
                 _ => continue,
             };
             let identity = MemberSourceIdentity::from_observation(source, &url);

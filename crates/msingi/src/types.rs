@@ -53,17 +53,21 @@ impl Display for House {
 // and a member. Each source converts its own pages into these, so ingest
 // code and the source traits never name a source's module.
 
+/// Where a sitting's transcript was read from. Serialized as the site's base URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSource {
-    Archive,
-    Current,
+    /// mzalendo's old site, info.mzalendo.com, for sittings before
+    /// 2013-03-28.
+    MzalendoArchive,
+    /// mzalendo's current site, mzalendo.com.
+    MzalendoCurrent,
 }
 
 impl Display for DataSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DataSource::Archive => write!(f, "{}", crate::mzalendo::archive::BASE_URL),
-            DataSource::Current => write!(f, "{}", crate::mzalendo::current::BASE_URL),
+            DataSource::MzalendoArchive => write!(f, "{}", crate::mzalendo::archive::BASE_URL),
+            DataSource::MzalendoCurrent => write!(f, "{}", crate::mzalendo::current::BASE_URL),
         }
     }
 }
@@ -78,8 +82,8 @@ impl<'de> serde::Deserialize<'de> for DataSource {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         match s.as_str() {
-            "archive" | "https://info.mzalendo.com" => Ok(DataSource::Archive),
-            "current" | "https://mzalendo.com" => Ok(DataSource::Current),
+            "archive" | "https://info.mzalendo.com" => Ok(DataSource::MzalendoArchive),
+            "current" | "https://mzalendo.com" => Ok(DataSource::MzalendoCurrent),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &[

@@ -44,7 +44,7 @@ impl From<crate::mzalendo::archive::types::HansardListing> for HansardListing {
             session_type: None,
             start_time: l.start_time,
             end_time: l.end_time,
-            source: DataSource::Archive,
+            source: DataSource::MzalendoArchive,
             kind: HansardListingKind::Transcript,
         }
     }
@@ -60,7 +60,7 @@ impl From<crate::mzalendo::current::types::HansardListing> for HansardListing {
             session_type: Some(l.session_type),
             start_time: None,
             end_time: None,
-            source: DataSource::Current,
+            source: DataSource::MzalendoCurrent,
             kind: match l.kind {
                 crate::mzalendo::current::types::HansardListingKind::Transcript => {
                     HansardListingKind::Transcript
@@ -88,7 +88,7 @@ impl HansardSitting {
                 .into_iter()
                 .map(HansardSection::from)
                 .collect(),
-            source: DataSource::Archive,
+            source: DataSource::MzalendoArchive,
             day_of_week: None,
             start_time: sitting.start_time,
             end_time: sitting.end_time,
@@ -115,7 +115,7 @@ impl HansardSitting {
                 .into_iter()
                 .map(HansardSection::from)
                 .collect(),
-            source: DataSource::Current,
+            source: DataSource::MzalendoCurrent,
             day_of_week: Some(sitting.day_of_week),
             start_time: sitting.time,
             end_time: None,

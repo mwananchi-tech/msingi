@@ -318,7 +318,7 @@ impl<S: DataStore> IngestPipeline<S> {
                     .upsert_member(&MemberRecord {
                         name: member.name.clone(),
                         url: normalise_url(&member.url),
-                        source: msingi::DataSource::Current,
+                        source: msingi::DataSource::MzalendoCurrent,
                         house: member.house.to_string(),
                         parliament: parliament.to_string(),
                         role: member.role.clone(),
@@ -1124,8 +1124,8 @@ fn failed_before_discovery(error: &str) -> IngestionRunCompletion {
 
 fn source_key(source: DataSource) -> &'static str {
     match source {
-        DataSource::Current => "mzalendo-current",
-        DataSource::Archive => "mzalendo-archive",
+        DataSource::MzalendoCurrent => "mzalendo-current",
+        DataSource::MzalendoArchive => "mzalendo-archive",
     }
 }
 
@@ -1231,16 +1231,16 @@ mod tests {
     #[test]
     fn skip_logic_matches_current_alias_by_external_key_before_url() {
         let ingested = [SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "https://mzalendo.com/democracy-tools/hansard/thursday-12th-february-2026-afternoon-sitting-2438/",
         )];
         let listings = vec![
             listing(
-                DataSource::Current,
+                DataSource::MzalendoCurrent,
                 "/democracy-tools/hansard/document/2438/",
             ),
             listing(
-                DataSource::Current,
+                DataSource::MzalendoCurrent,
                 "/democracy-tools/hansard/document/3096/",
             ),
         ];
@@ -1253,11 +1253,11 @@ mod tests {
     #[test]
     fn skip_logic_keeps_source_namespaces_separate() {
         let ingested = [SittingSourceIdentity::from_observation(
-            DataSource::Archive,
+            DataSource::MzalendoArchive,
             "https://info.mzalendo.com/hansard/sitting/senate/2020-12-29-14-30-00",
         )];
         let listings = vec![listing(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/democracy-tools/hansard/document/00/",
         )];
 
@@ -1274,7 +1274,7 @@ mod tests {
             run.record_already_ingested();
         }
         let mut pdf = listing(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "https://www.parliament.go.ke/hansard.pdf",
         );
         pdf.kind = HansardListingKind::ExternalPdf;

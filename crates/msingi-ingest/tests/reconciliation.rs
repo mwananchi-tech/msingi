@@ -99,7 +99,7 @@ async fn sitting_reconciliation_links_speakers_without_member_import() {
         .upsert_member(&MemberRecord {
             name: format!("Canonical Member {marker}"),
             url: format!("/mps-performance/13th-parliament/national-assembly/{slug}/"),
-            source: msingi::DataSource::Current,
+            source: msingi::DataSource::MzalendoCurrent,
             house: "National Assembly".into(),
             parliament: "13th-parliament".into(),
             role: None,
@@ -112,7 +112,7 @@ async fn sitting_reconciliation_links_speakers_without_member_import() {
         .upsert_member(&MemberRecord {
             name: format!("Archive Member {marker}"),
             url: format!("/person/archive-{marker}/"),
-            source: msingi::DataSource::Archive,
+            source: msingi::DataSource::MzalendoArchive,
             house: "National Assembly".into(),
             parliament: "13th-parliament".into(),
             role: None,
@@ -140,7 +140,7 @@ async fn sitting_reconciliation_links_speakers_without_member_import() {
         .upsert_member(&MemberRecord {
             name: format!("Preserved Member {marker}"),
             url: format!("/person/preserved-{marker}/"),
-            source: msingi::DataSource::Current,
+            source: msingi::DataSource::MzalendoCurrent,
             house: "National Assembly".into(),
             parliament: "13th-parliament".into(),
             role: None,
@@ -493,7 +493,7 @@ fn synthetic_linkage_sitting(
     speakers: &[(String, Option<String>)],
 ) -> msingi::HansardSitting {
     let mut sitting = synthetic_topic_sitting(marker, "unused");
-    sitting.source = msingi::DataSource::Current;
+    sitting.source = msingi::DataSource::MzalendoCurrent;
     sitting.url = format!("https://mzalendo.com/democracy-tools/hansard/integration-{marker}");
     sitting.sections[0].subsections[0].contributions = speakers
         .iter()
@@ -528,7 +528,7 @@ fn synthetic_topic_sitting(marker: Uuid, speaker_name: &str) -> msingi::HansardS
             }],
             contributions: vec![],
         }],
-        source: msingi::DataSource::Archive,
+        source: msingi::DataSource::MzalendoArchive,
         day_of_week: None,
         start_time: None,
         end_time: None,
