@@ -16,6 +16,9 @@ use crate::youtube::{SectionAnchor, TranscriptSegment};
 pub struct ParliamentTranscriptTarget {
     pub sitting_id: Uuid,
     pub pdf_url: String,
+    /// Whether the transcript held now was already read from Parliament's
+    /// PDF.
+    pub from_parliament: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

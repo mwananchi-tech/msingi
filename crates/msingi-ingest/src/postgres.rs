@@ -1584,9 +1584,14 @@ impl DataStore for PostgresStore {
         &self,
         parliament: &str,
     ) -> Result<Vec<ParliamentTranscriptTarget>> {
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        let parliament_source = serde_json::to_value(msingi::DataSource::Parliament)?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
             r#"
-            SELECT DISTINCT ON (s.id) s.id, ss.source_url
+            SELECT DISTINCT ON (s.id) s.id, ss.source_url,
+                   coalesce(s.raw_json->>'source' = $3, false)
             FROM sitting_sources ss
             JOIN data_sources ds ON ds.id = ss.data_source_id
             JOIN sittings s ON s.id = ss.sitting_id
@@ -1597,14 +1602,18 @@ impl DataStore for PostgresStore {
         .persistent(false)
         .bind(PARLIAMENT_SOURCE_KEY)
         .bind(parliament)
+        .bind(&parliament_source)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(sitting_id, pdf_url)| ParliamentTranscriptTarget {
-                sitting_id,
-                pdf_url,
-            })
+            .map(
+                |(sitting_id, pdf_url, from_parliament)| ParliamentTranscriptTarget {
+                    sitting_id,
+                    pdf_url,
+                    from_parliament,
+                },
+            )
             .collect())
     }
 

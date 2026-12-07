@@ -60,7 +60,9 @@ For each attached sitting:
 3. If the transcript then reads the same as the one held, only the source is recorded (`raw_json.source`, `url`, `pdf_url`, `sittings.source`). A sitting summary that matched the old transcript is kept fresh, since the words did not change.
 4. If it differs, the sitting is reconciled like any ingest: derived rows are replaced, and changed summaries go stale. The run logs each such sitting with its speech and word counts.
 
-A sitting already read from Parliament is skipped, and `ingest --refresh-existing` from mzalendo skips it too, so a refresh never takes a transcript back. The run is recorded under `parliament-go-ke` with `operation = "parliament_transcripts"`.
+A sitting already read from Parliament is skipped without loading its transcript, and `ingest --refresh-existing` from mzalendo skips it too, so a refresh never takes a transcript back. After a fix to the PDF parser, `--reparse` reads those sittings' PDFs again as well.
+
+Each held transcript is loaded only when its sitting is reached. All of them together are hundreds of megabytes, more than Supabase's connection pooler passes in one result. The run is recorded under `parliament-go-ke` with `operation = "parliament_transcripts"`.
 
 On the September to October 2026 test database: 35 attached sittings, 34 read the same, and NA 22 October differed. Parliament's corrected edition fixes spellings ("Funyula"), joins split headings, and, with the heading fix below, yields 5 bill mentions where mzalendo's copy gave 1.
 

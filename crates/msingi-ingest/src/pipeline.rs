@@ -561,6 +561,7 @@ impl<S: DataStore> IngestPipeline<S> {
         &self,
         source: &T,
         parliament: &str,
+        reparse: bool,
     ) -> Result<ParliamentTranscriptStats>
     where
         T: msingi::source::TranscriptSource + ?Sized,
@@ -591,6 +592,13 @@ impl<S: DataStore> IngestPipeline<S> {
         };
         let mut stats = ParliamentTranscriptStats::default();
         for target in targets {
+            // Already read from Parliament's PDF: nothing to do, unless a
+            // parser fix asks for every PDF to be read again.
+            if target.from_parliament && !reparse {
+                stats.already += 1;
+                run.record_already_ingested();
+                continue;
+            }
             let raw = match self.store.stored_sitting(target.sitting_id).await {
                 Ok(Some((_, raw))) => raw,
                 Ok(None) => {
@@ -613,7 +621,7 @@ impl<S: DataStore> IngestPipeline<S> {
                     continue;
                 }
             };
-            if held.source == DataSource::Parliament {
+            if held.source == DataSource::Parliament && !reparse {
                 stats.already += 1;
                 run.record_already_ingested();
                 continue;
