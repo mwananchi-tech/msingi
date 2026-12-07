@@ -63,11 +63,13 @@ static UPLOAD_MONTH: LazyLock<Regex> =
 static NODE_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?(node/\d+)$").expect("invalid node path regex"));
 
-/// The path of a House's committee menu page.
-pub(in crate::parliament) fn menu_path(house: House) -> &'static str {
+/// The path of a House's committee menu page. A joint sitting has no
+/// committees of its own, so it has no menu.
+pub(in crate::parliament) fn menu_path(house: House) -> Option<&'static str> {
     match house {
-        House::NationalAssembly => "/the-national-assembly/committees",
-        House::Senate => "/the-senate/committees/senate-committees",
+        House::NationalAssembly => Some("/the-national-assembly/committees"),
+        House::Senate => Some("/the-senate/committees/senate-committees"),
+        House::Joint => None,
     }
 }
 
@@ -98,6 +100,7 @@ pub(in crate::parliament) fn parse_committee_menu(
     let menu_selector = match house {
         House::NationalAssembly => &*NA_MENU,
         House::Senate => &*SENATE_MENU,
+        House::Joint => return Vec::new(),
     };
     let Some(menu) = document.select(menu_selector).next() else {
         return Vec::new();

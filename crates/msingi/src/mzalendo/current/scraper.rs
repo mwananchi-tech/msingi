@@ -139,7 +139,10 @@ impl CurrentScraper {
         let text = pdf::extract_text(pdf_bytes).await?;
         let mut sitting = pdf::parse_sitting(&text, &pdf_url)?;
         if let Some(identity) = page_identity {
-            if identity.house != sitting.house || identity.date != sitting.date {
+            // mzalendo files a joint sitting of both Houses under one House;
+            // its PDF says it is joint, and that is what it is stored as.
+            let house_agrees = identity.house == sitting.house || sitting.house == House::Joint;
+            if !house_agrees || identity.date != sitting.date {
                 return Err(PdfError::Validation(format!(
                     "Mzalendo listing identifies {:?} {}, but PDF identifies {:?} {}",
                     identity.house, identity.date, sitting.house, sitting.date

@@ -33,9 +33,16 @@ static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)The (?:House|Senate) met (?:at|in)(?:[^\n\d]{0,120}\bat)?\s+(\d{1,2})[.:](\d{2})\s*([ap])\.?m\.?",
+        r"(?i)(?:The (?:House|Senate)|Parliament) met (?:at|in)(?:[^\n\d]{0,120}\bat)?\s+(\d{1,2})[.:](\d{2})\s*([ap])\.?m\.?",
     )
     .expect("valid PDF time regex")
+});
+/// The cover of a joint sitting of both Houses.
+static JOINT_SITTING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bJOINT\s+SITTING\s+OF\s+(?:THE\s+)?NATIONAL\s+ASSEMBLY\s+AND\s+(?:THE\s+)?SENATE\b",
+    )
+    .expect("valid joint sitting regex")
 });
 static SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -199,6 +206,20 @@ pub fn parse_cover(text: &str) -> Result<HansardPdfCover, PdfError> {
 }
 
 fn parse_house(text: &str) -> Result<House, PdfError> {
+    // A joint sitting's cover says "JOINT SITTING OF THE NATIONAL ASSEMBLY
+    // AND THE SENATE", often split over two lines, and its running header
+    // may still name one House ("NATIONAL ASSEMBLY DEBATES"). Look for it
+    // first, in the opening lines only, so a regular sitting that mentions a
+    // past joint sitting is not taken for one.
+    let opening: String = text
+        .lines()
+        .take(40)
+        .map(clean_markdown_line)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if JOINT_SITTING_RE.is_match(&opening) {
+        return Ok(House::Joint);
+    }
     for line in text.lines() {
         match clean_markdown_line(line).as_str() {
             "NATIONAL ASSEMBLY" | "THE NATIONAL ASSEMBLY" => {
@@ -358,6 +379,10 @@ fn is_sitting_start(line: &str) -> bool {
         "The House met in",
         "The Senate met at",
         "The Senate met in",
+        // A joint sitting of both Houses: "(Parliament met at 2.52 p.m. in
+        // the National Assembly Chamber)".
+        "Parliament met at",
+        "Parliament met in",
     ]
     .iter()
     .any(|marker| line.contains(marker))
@@ -806,6 +831,48 @@ Petition.
         assert_eq!(cover.date, sitting.date);
         assert_eq!(cover.start_time, sitting.time);
         assert!(cover.start_time.is_some());
+    }
+
+    #[tokio::test]
+    async fn joint_sittings_are_read_as_joint() {
+        // The State of the Nation address, 9 November 2023: "PARLIAMENT OF
+        // KENYA / JOINT SITTING OF THE NATIONAL / ASSEMBLY AND THE SENATE",
+        // and "Parliament met at 2.52 p.m.".
+        let bytes = std::fs::read("fixtures/parliament/hansard_pdf_joint_sitting_2023.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let cover = parse_cover(&text).unwrap();
+        assert_eq!(cover.house, House::Joint);
+        assert_eq!(cover.date.to_string(), "2023-11-09");
+        assert_eq!(
+            cover.start_time,
+            NaiveTime::from_hms_opt(14, 52, 0),
+            "\"Parliament met at 2.52 p.m.\" is the start time"
+        );
+        let sitting = parse_sitting(&text, "https://www.parliament.go.ke/x.pdf").unwrap();
+        assert_eq!(sitting.house, House::Joint);
+        assert!(!sitting.sections.is_empty());
+
+        // 29 September 2022: the running header says "NATIONAL ASSEMBLY
+        // DEBATES", but the cover is a joint sitting's.
+        let bytes = std::fs::read("fixtures/parliament/hansard_pdf_joint_sitting_2022.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let cover = parse_cover(&text).unwrap();
+        assert_eq!(cover.house, House::Joint);
+        assert_eq!(cover.date.to_string(), "2022-09-29");
+        assert_eq!(cover.start_time, NaiveTime::from_hms_opt(15, 5, 0));
+        let sitting = parse_sitting(&text, "https://www.parliament.go.ke/y.pdf").unwrap();
+        assert_eq!(sitting.house, House::Joint);
+        assert_eq!(sitting.session_type, "Afternoon Sitting");
+    }
+
+    #[test]
+    fn a_regular_sitting_is_not_a_joint_one() {
+        assert_eq!(
+            parse_house("NATIONAL ASSEMBLY\nTHE HANSARD\nThe House met at 2.30 p.m.").unwrap(),
+            House::NationalAssembly
+        );
     }
 
     fn contributions(sitting: &HansardSitting) -> Vec<&Contribution> {

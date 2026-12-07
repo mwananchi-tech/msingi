@@ -55,6 +55,47 @@ enum Command {
     /// Make Parliament's own PDF the transcript of each held sitting it is
     /// attached to (run parliament-sources first). Needs no LLM.
     ParliamentTranscripts(ParliamentTranscriptsCmd),
+    /// Fold each joint sitting's copies (mzalendo files one under each
+    /// House) into one sitting per day, labelled joint. Needs no LLM.
+    MergeJointSittings(MergeJointSittingsCmd),
+}
+
+#[derive(Args)]
+struct MergeJointSittingsCmd {
+    /// List what would be merged without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl MergeJointSittingsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        match store.merge_joint_sittings(self.dry_run).await {
+            Ok(merges) => {
+                for merge in &merges {
+                    log::info!(
+                        "merge-joint-sittings: {} keeps {}, folds in {:?}",
+                        merge.date,
+                        merge.survivor,
+                        merge.duplicates
+                    );
+                }
+                let folded: usize = merges.iter().map(|merge| merge.duplicates.len()).sum();
+                log::info!(
+                    "merge-joint-sittings: {} joint sitting(s), {folded} copie(s) folded in{}",
+                    merges.len(),
+                    if self.dry_run {
+                        " (dry run, nothing changed)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Err(error) => {
+                log::error!("merge-joint-sittings failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1783,6 +1824,7 @@ async fn main() {
             cmd.run(&pipeline).await;
         }
         Command::ParliamentSources(cmd) => cmd.run(&store).await,
+        Command::MergeJointSittings(cmd) => cmd.run(&store).await,
         Command::ParliamentTranscripts(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)

@@ -64,6 +64,17 @@ A sitting already read from Parliament is skipped, and `ingest --refresh-existin
 
 On the September to October 2026 test database: 35 attached sittings, 34 read the same, and NA 22 October differed. Parliament's corrected edition fixes spellings ("Funyula"), joins split headings, and, with the heading fix below, yields 5 bill mentions where mzalendo's copy gave 1.
 
+### Joint sittings (`merge-joint-sittings`)
+
+A joint sitting of the National Assembly and the Senate, such as the President's State of the Nation address, is one sitting and is held as one, with `house = 'Joint Sitting'` (`House::Joint`, serialized `joint`) (#174).
+
+- **Reading.** Its PDF's cover says "JOINT SITTING OF THE NATIONAL ASSEMBLY AND THE SENATE" and "(Parliament met at 2.52 p.m. …)". `hansard_pdf` reads that as `House::Joint`, even when the running header names one House.
+- **Identity.** mzalendo files a joint sitting under each House, sometimes twice, and each House's listing on parliament.go.ke carries its PDF. A joint sitting is identified by its date: a new source of a joint sitting attaches to the one already held that day instead of becoming a second row.
+  - `parliament-sources` treats a held joint sitting as a candidate under either House.
+  - `parliament-transcripts` relabels a held National Assembly or Senate row "Joint Sitting" when Parliament's PDF says it is one.
+- **Speakers.** A joint sitting's speakers are matched against members of both Houses.
+- **Merging existing copies.** `msingi-pipeline merge-joint-sittings [--dry-run]` folds the copies held before this into one sitting per day. A row counts as a joint sitting when it's labelled one, or when its transcript opens with the joint heading. The row Parliament's PDF is attached to survives, else the National Assembly's. It takes the others' sources, and any video or captions it lacks, and the others are deleted with their derived rows, which only repeat its own. The command is idempotent; a second run folds nothing.
+
 ### Re-extracting stored sittings (`reextract`)
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.
