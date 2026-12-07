@@ -1,0 +1,77 @@
+name: Parliament refresh
+
+# Reads Parliament's own Hansard listings, the main transcript source (#132):
+#
+#   parliament-sources       attaches each listed PDF to the sitting it records,
+#                            and gives sittings their videos
+#   parliament-transcripts   takes each attached sitting's transcript from the
+#                            PDF, and with --add-missing adds the sittings only
+#                            Parliament lists, for the last LOOKBACK_DAYS days
+#   parliament-sources       again, so the new sittings get their videos
+#
+# Parliament uploads a sitting's Hansard some days after it, so a look-back
+# window catches late uploads. Both commands are idempotent: a sitting already
+# read from Parliament is skipped, and a day we hold is never added twice.
+# Needs no LLM. Needs only the shared ENRICH_DATABASE_URL secret, and exits
+# with a notice when it is not configured.
+
+on:
+  schedule:
+    - cron: "0 5 * * 2,5" # Tuesdays and Fridays at 05:00 UTC
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "Add sittings Parliament lists from this many days back"
+        type: number
+        default: 60
+
+concurrency:
+  group: parliament-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      # Keep in sync with rust-toolchain.toml (single source of truth).
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build pipeline
+        run: cargo build -p msingi-ingest --release
+
+      - name: Refresh from Parliament
+        env:
+          DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || 60 }}
+        run: |
+          set -u
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "::notice::ENRICH_DATABASE_URL is not configured; skipping."
+            exit 0
+          fi
+          start=$(date -u -d "${LOOKBACK_DAYS} days ago" +%F)
+          failed=0
+          run() {
+            echo "::group::$*"
+            if ./target/release/msingi-pipeline "$@"; then
+              echo "$1: done"
+            else
+              echo "::error::$1 failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          }
+          run parliament-sources --parliament 13th-parliament
+          run parliament-transcripts --parliament 13th-parliament --add-missing --start-date "$start"
+          run parliament-sources --parliament 13th-parliament
+          exit $failed
