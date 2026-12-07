@@ -71,6 +71,8 @@ const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parli
 const KENYA_LAW_MIGRATION: &str = include_str!("../migrations/0032_kenya_law.sql");
 #[cfg(test)]
 const COMMITTEES_MIGRATION: &str = include_str!("../migrations/0033_committees.sql");
+#[cfg(test)]
+const SITTING_CAPTIONS_MIGRATION: &str = include_str!("../migrations/0034_sitting_captions.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -186,6 +188,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0032_kenya_law.sql"),
     "\n",
     include_str!("../migrations/0033_committees.sql"),
+    "\n",
+    include_str!("../migrations/0034_sitting_captions.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -3451,14 +3455,9 @@ impl DataStore for PostgresStore {
         .execute(&mut *tx)
         .await?;
 
-        // A fresh fetch is truth: replace the sitting's segments wholesale.
+        // A fresh fetch is truth: replace the sitting's captions wholesale.
+        // A repeated start time keeps its first line.
         if !transcript_segments.is_empty() {
-            sqlx::query("DELETE FROM sitting_transcript_segments WHERE sitting_id = $1")
-                .persistent(false)
-                .bind(sitting_id)
-                .execute(&mut *tx)
-                .await?;
-
             let start_ms: Vec<i64> = transcript_segments
                 .iter()
                 .map(|segment| segment.start_ms)
@@ -3469,10 +3468,14 @@ impl DataStore for PostgresStore {
                 .collect();
             sqlx::query(
                 r#"
-                INSERT INTO sitting_transcript_segments (sitting_id, start_ms, text)
-                SELECT $1, s.ms, s.line
-                FROM UNNEST($2::bigint[], $3::text[]) AS s(ms, line)
-                ON CONFLICT DO NOTHING
+                INSERT INTO sitting_captions (sitting_id, segments)
+                SELECT $1, jsonb_agg(jsonb_build_array(s.ms, s.line) ORDER BY s.ms)
+                FROM (
+                    SELECT DISTINCT ON (ms) ms, line
+                    FROM UNNEST($2::bigint[], $3::text[]) WITH ORDINALITY AS u(ms, line, n)
+                    ORDER BY ms, n
+                ) s
+                ON CONFLICT (sitting_id) DO UPDATE SET segments = EXCLUDED.segments
                 "#,
             )
             .persistent(false)
@@ -3493,10 +3496,11 @@ impl DataStore for PostgresStore {
     ) -> Result<Vec<TranscriptSegment>> {
         let rows = sqlx::query_as::<_, (i64, String)>(
             r#"
-            SELECT start_ms, text
-            FROM sitting_transcript_segments
+            SELECT (pair->>0)::BIGINT, pair->>1
+            FROM sitting_captions,
+                 jsonb_array_elements(segments) WITH ORDINALITY AS e(pair, n)
             WHERE sitting_id = $1
-            ORDER BY start_ms
+            ORDER BY n
             "#,
         )
         .persistent(false)
@@ -3557,11 +3561,11 @@ mod tests {
         FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
         INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
         KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS,
-        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
-        SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
-        SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
-        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
-        UPDATE_SITTING_SQL,
+        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, SITTING_CAPTIONS_MIGRATION,
+        SITTING_PARLIAMENT_MIGRATION, SITTING_SECTION_TIMESTAMPS_MIGRATION,
+        SITTING_TRANSCRIPT_SEGMENTS_MIGRATION, SITTING_YOUTUBE_TRANSCRIPT_MIGRATION,
+        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, SPEAKER_NAME_CHECK_MIGRATION,
+        SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -3617,7 +3621,11 @@ mod tests {
         assert!(parliament_source_position < kenya_law_position);
         let committees_position = MIGRATIONS.find(COMMITTEES_MIGRATION).unwrap();
         assert!(kenya_law_position < committees_position);
-        assert!(MIGRATIONS.ends_with(COMMITTEES_MIGRATION));
+        let committees_position = MIGRATIONS.find(COMMITTEES_MIGRATION).unwrap();
+        let captions_position = MIGRATIONS.find(SITTING_CAPTIONS_MIGRATION).unwrap();
+        assert!(segments_position < captions_position);
+        assert!(committees_position < captions_position);
+        assert!(MIGRATIONS.ends_with(SITTING_CAPTIONS_MIGRATION));
     }
 
     #[test]
