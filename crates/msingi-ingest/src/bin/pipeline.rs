@@ -52,6 +52,68 @@ enum Command {
     /// already stored, without fetching anything. Use after changing
     /// extraction.
     Reextract(ReextractCmd),
+    /// Make Parliament's own PDF the transcript of each held sitting it is
+    /// attached to (run parliament-sources first). Needs no LLM.
+    ParliamentTranscripts(ParliamentTranscriptsCmd),
+}
+
+#[derive(Args)]
+struct ParliamentTranscriptsCmd {
+    /// Parliament whose sittings to read
+    #[arg(long, default_value = "13th-parliament")]
+    parliament: String,
+
+    /// Also add the sittings only Parliament lists: PDFs for a House and day
+    /// we hold no sitting for. Limit it with --start-date and --end-date.
+    #[arg(long)]
+    add_missing: bool,
+
+    /// With --add-missing, only PDFs from this date (YYYY-MM-DD)
+    #[arg(long)]
+    start_date: Option<NaiveDate>,
+
+    /// With --add-missing, only PDFs up to this date (YYYY-MM-DD)
+    #[arg(long)]
+    end_date: Option<NaiveDate>,
+
+    /// Read and compare without writing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl ParliamentTranscriptsCmd {
+    async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
+            log::error!("parliament-transcripts: could not build the scraper: {e}");
+            process::exit(1);
+        });
+        let mut failed = false;
+        match pipeline
+            .ingest_parliament_transcripts(&scraper, &self.parliament)
+            .await
+        {
+            Ok(stats) => log::info!("parliament-transcripts: {stats}"),
+            Err(error) => {
+                log::error!("parliament-transcripts failed: {error}");
+                failed = true;
+            }
+        }
+        if self.add_missing {
+            match pipeline
+                .add_parliament_sittings(&scraper, &self.parliament, self.start_date, self.end_date)
+                .await
+            {
+                Ok(stats) => log::info!("parliament-transcripts: new sittings: {stats}"),
+                Err(error) => {
+                    log::error!("parliament-transcripts: new sittings failed: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            process::exit(1);
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1709,6 +1771,12 @@ async fn main() {
             cmd.run(&pipeline).await;
         }
         Command::ParliamentSources(cmd) => cmd.run(&store).await,
+        Command::ParliamentTranscripts(cmd) => {
+            let pipeline = IngestPipeline::new(scraper, store)
+                .with_dry_run(cmd.dry_run)
+                .with_metrics(NoopSink);
+            cmd.run(&pipeline).await;
+        }
         Command::Reextract(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)
