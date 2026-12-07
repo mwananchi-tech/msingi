@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
     #[error(transparent)]
-    Mzalendo(#[from] crate::mzalendo::unified::ScraperError),
+    Mzalendo(#[from] crate::mzalendo::unified::MzalendoScraperError),
     #[error(transparent)]
     Parliament(#[from] crate::parliament::ScraperError),
     #[error(transparent)]

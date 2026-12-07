@@ -16,12 +16,12 @@ pub enum ScraperError {
 }
 
 #[derive(Debug, Clone)]
-pub struct WebScraper {
+pub struct ArchiveScraper {
     client: Client,
     base_url: String,
 }
 
-impl WebScraper {
+impl ArchiveScraper {
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))

@@ -33,14 +33,14 @@ pub enum ScraperError {
 }
 
 #[derive(Debug, Clone)]
-pub struct WebScraper {
+pub struct CurrentScraper {
     client: Client,
     base_url: String,
     /// Preserves listing metadata because the sitting API receives only a URL.
     listings: Arc<Mutex<HashMap<String, HansardListing>>>,
 }
 
-impl WebScraper {
+impl CurrentScraper {
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn remembers_listing_identity_for_direct_pdf_fetches() {
-        let scraper = WebScraper::new().unwrap();
+        let scraper = CurrentScraper::new().unwrap();
         let url = "https://www.parliament.go.ke/hansard.pdf";
         scraper.remember_listings(&[HansardListing {
             house: House::Senate,
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn normalizes_listing_cache_trailing_slashes() {
-        let scraper = WebScraper::new().unwrap();
+        let scraper = CurrentScraper::new().unwrap();
         scraper.remember_listings(&[HansardListing {
             house: House::Senate,
             date: chrono::NaiveDate::from_ymd_opt(2026, 8, 5).unwrap(),

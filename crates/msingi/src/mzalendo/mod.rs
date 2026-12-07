@@ -8,11 +8,13 @@
 //!   merges their results.
 //!
 //! `MzalendoHansardScraper` implements the source traits for transcripts, members and
-//! the bill tracker.
+//! the bill tracker. It and its error are re-exported here.
 
 pub(crate) mod archive;
 pub(crate) mod current;
 pub mod unified;
+
+pub use unified::{MzalendoHansardScraper, MzalendoScraperError};
 
 use async_trait::async_trait;
 

@@ -2,10 +2,7 @@ use chrono::NaiveDate;
 use futures::future;
 
 use crate::{
-    mzalendo::{
-        archive::scraper::WebScraper as ArchiveScraper,
-        current::scraper::WebScraper as CurrentScraper,
-    },
+    mzalendo::{archive::scraper::ArchiveScraper, current::scraper::CurrentScraper},
     slug,
     types::House,
 };
@@ -64,7 +61,7 @@ impl SittingListOptions {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ScraperError {
+pub enum MzalendoScraperError {
     #[error(transparent)]
     Archive(#[from] crate::mzalendo::archive::scraper::ScraperError),
     #[error(transparent)]
@@ -78,7 +75,7 @@ pub struct MzalendoHansardScraper {
 }
 
 impl MzalendoHansardScraper {
-    pub fn new() -> Result<Self, ScraperError> {
+    pub fn new() -> Result<Self, MzalendoScraperError> {
         Ok(Self {
             archive: ArchiveScraper::new()?,
             current: CurrentScraper::new()?,
@@ -100,7 +97,7 @@ impl MzalendoHansardScraper {
     pub async fn list_sittings(
         &self,
         opts: SittingListOptions,
-    ) -> Result<Vec<HansardListing>, ScraperError> {
+    ) -> Result<Vec<HansardListing>, MzalendoScraperError> {
         match ListingRoute::from_dates(opts.start_date, opts.end_date) {
             ListingRoute::Archive => {
                 let mut listings = self
@@ -166,7 +163,10 @@ impl MzalendoHansardScraper {
 
     /// Fetch the full transcript of a sitting by URL or slug.
     /// The data source is detected automatically from the URL shape.
-    pub async fn get_sitting(&self, url_or_slug: &str) -> Result<HansardSitting, ScraperError> {
+    pub async fn get_sitting(
+        &self,
+        url_or_slug: &str,
+    ) -> Result<HansardSitting, MzalendoScraperError> {
         let source = slug::sitting_source(url_or_slug);
         let url = slug::sitting_url(source, url_or_slug);
         match source {
@@ -189,7 +189,7 @@ impl MzalendoHansardScraper {
         house: House,
         parliament: &str,
         page: u32,
-    ) -> Result<Vec<Member>, ScraperError> {
+    ) -> Result<Vec<Member>, MzalendoScraperError> {
         Ok(self.current.fetch_members(house, parliament, page).await?)
     }
 
@@ -197,14 +197,14 @@ impl MzalendoHansardScraper {
         &self,
         house: House,
         parliament: &str,
-    ) -> Result<Vec<Member>, ScraperError> {
+    ) -> Result<Vec<Member>, MzalendoScraperError> {
         Ok(self.current.fetch_all_members(house, parliament).await?)
     }
 
     pub async fn list_all_members_all_houses(
         &self,
         parliament: &str,
-    ) -> Result<Vec<Member>, ScraperError> {
+    ) -> Result<Vec<Member>, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_all_members_all_houses(parliament)
@@ -216,7 +216,7 @@ impl MzalendoHansardScraper {
         url_or_slug: &str,
         all_activity: bool,
         all_bills: bool,
-    ) -> Result<MemberProfile, ScraperError> {
+    ) -> Result<MemberProfile, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_member_profile(
@@ -231,7 +231,7 @@ impl MzalendoHansardScraper {
         &self,
         url_or_slug: &str,
         page: u32,
-    ) -> Result<Vec<ParliamentaryActivity>, ScraperError> {
+    ) -> Result<Vec<ParliamentaryActivity>, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_member_activity(&slug::member_profile_target(url_or_slug), page)
@@ -242,7 +242,7 @@ impl MzalendoHansardScraper {
         &self,
         url_or_slug: &str,
         page: u32,
-    ) -> Result<Vec<Bill>, ScraperError> {
+    ) -> Result<Vec<Bill>, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_member_bills(&slug::member_profile_target(url_or_slug), page)
@@ -250,7 +250,10 @@ impl MzalendoHansardScraper {
     }
 
     /// One page of the mzalendo bill tracker listing.
-    pub async fn list_tracker_bills(&self, page: u32) -> Result<BillTrackerPage, ScraperError> {
+    pub async fn list_tracker_bills(
+        &self,
+        page: u32,
+    ) -> Result<BillTrackerPage, MzalendoScraperError> {
         Ok(self.current.fetch_bill_tracker_page(page).await?)
     }
 
@@ -258,7 +261,7 @@ impl MzalendoHansardScraper {
     pub async fn get_tracker_bill(
         &self,
         url_or_slug: &str,
-    ) -> Result<BillTrackerEntry, ScraperError> {
+    ) -> Result<BillTrackerEntry, MzalendoScraperError> {
         Ok(self.current.fetch_bill_tracker_entry(url_or_slug).await?)
     }
 
@@ -268,7 +271,7 @@ impl MzalendoHansardScraper {
         start_date: Option<NaiveDate>,
         end_date: Option<NaiveDate>,
         house: Option<House>,
-    ) -> Result<Vec<HansardListing>, ScraperError> {
+    ) -> Result<Vec<HansardListing>, MzalendoScraperError> {
         let mut listings: Vec<HansardListing> = self
             .archive
             .fetch_hansard_list()

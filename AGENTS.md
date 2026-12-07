@@ -39,7 +39,7 @@ monitoring/          Prometheus + Grafana provisioning (make metrics-up)
 Each source is its own module with its own scraper; never reach one source through another's.
 
 - **One module per source**, laid out the same way: `mod.rs` (what the source is, its base URL, its public re-exports), `scraper.rs` (HTTP only: requests, pacing, retries, the `ScraperError` type), `parser.rs` (turning pages into types, no network; a `parser/` directory with one file per kind of page when there are several), and `types.rs` (what the parser returns).
-- **Public scraper per source**: `msingi::MzalendoHansardScraper` (mzalendo), `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. `MzalendoHansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
+- **Public scraper per source**: `msingi::mzalendo::MzalendoHansardScraper`, `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. In docs, name each by its module path like this, not by the crate-root re-exports. `MzalendoHansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
 - **Traits for capabilities** live in `msingi::source`. Each source implements them in its own `mod.rs`, next to its scraper (`impl CommitteeSource for ParliamentScraper` sits in `parliament/mod.rs`), so which traits a source offers reads off its module. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
 - **Fixtures** live under `crates/msingi/fixtures/<source>/` and are what the parser tests read.
 - **Scope to what exists.** Prod holds 13th-Parliament data. Parliament's committees exist only for the sitting Parliament, so `fetch_committees` refuses any other.
@@ -82,6 +82,7 @@ MSINGI_TEST_DATABASE_URL=postgres://msingi:msingi@localhost:5432/msingi \
 ## Testing conventions
 
 - `cargo test` must pass **offline**. Parser work is tested against saved pages in `crates/msingi/fixtures/` — when the source site changes format, save a new fixture there and test against it rather than hitting the live site.
+- The `msingi` crate's `README.md` is also its crate-level doc (`lib.rs` pulls it in with `#![doc = include_str!("../README.md")]`), so its code blocks compile as doctests. Keep them `rust,no_run`: they call live sources, so they must compile but never run in CI.
 - Database integration tests in `crates/msingi-ingest/tests/` are `#[ignore]`d and run only when `MSINGI_TEST_DATABASE_URL` is set **and equals** `postgres://msingi:msingi@localhost:5432/msingi` (a deliberate guard against running against anything but the local Dockerized DB). They take a Postgres advisory lock so they don't stomp each other, and they assert real invariants (reconciliation idempotency, summary preservation, ingestion-run accounting).
 - One extractor smoke test soft-skips unless `/tmp/current_sitting.json` exists.
 - When you touch pipeline accounting, reconciliation, or source identity, the unit tests in `pipeline.rs` and `store.rs` are the spec — keep them passing and extend them in kind.

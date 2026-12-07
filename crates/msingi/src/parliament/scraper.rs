@@ -54,13 +54,13 @@ pub enum ScraperError {
 }
 
 #[derive(Debug, Clone)]
-pub struct WebScraper {
+pub struct ParliamentScraper {
     client: Client,
     base_url: String,
     interval: Duration,
 }
 
-impl WebScraper {
+impl ParliamentScraper {
     /// A scraper for parliament.go.ke and Parliament's Hansard repositories.
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()
@@ -125,7 +125,7 @@ impl WebScraper {
     }
 }
 
-impl WebScraper {
+impl ParliamentScraper {
     /// Download a Hansard PDF from Parliament's own sites, at most 50 MB.
     async fn get_pdf(&self, pdf_url: &str) -> Result<Vec<u8>, ScraperError> {
         const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
@@ -231,7 +231,7 @@ impl WebScraper {
     }
 }
 
-impl WebScraper {
+impl ParliamentScraper {
     /// Every report in a House's Hansard repository, oldest first: since
     /// 1995 for the National Assembly, 2013 for the Senate. Sends one
     /// request at a time, forty reports each, a second apart.
@@ -294,7 +294,7 @@ impl WebScraper {
     }
 }
 
-impl WebScraper {
+impl ParliamentScraper {
     /// A repository search page. The repositories now and then take over a
     /// minute to answer, so a slow or failed request is tried once more
     /// after a pause.

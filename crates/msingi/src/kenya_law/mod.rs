@@ -17,7 +17,7 @@ use crate::source::{BillListSource, ListedBill, Source, SourceError};
 
 pub(crate) const BASE_URL: &str = "https://kenyalaw.org";
 
-pub use scraper::{ScraperError, WebScraper as KenyaLawScraper};
+pub use scraper::{KenyaLawScraper, ScraperError};
 
 impl Source for KenyaLawScraper {
     fn key(&self) -> &'static str {
