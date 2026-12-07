@@ -345,8 +345,11 @@ fn extract_blocks(text: &str) -> Vec<String> {
 
             let line_is_heading = is_heading(line);
             let line_starts_speaker = split_speaker(line).is_some();
-            let line_starts_note = line.starts_with('(') || line.starts_with('[');
+            let line_starts_item = LIST_ITEM_RE.is_match(line);
+            let line_starts_note =
+                !line_starts_item && (line.starts_with('(') || line.starts_with('['));
             if line_starts_speaker
+                || line_starts_item
                 || (line_is_heading && !current_is_heading)
                 || (line_starts_note && !current_is_note)
                 || (current_is_heading && !line_is_heading)
@@ -527,8 +530,18 @@ fn split_speaker(text: &str) -> Option<(&str, &str)> {
 static NOT_A_LABEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r",\s+[a-z]|[?!]\s").expect("valid not-a-label regex"));
 
+// A numbered or lettered item, as in "(a) by deleting subclause (2)" or
+// "(iv) the Controller of Budget": part of the speech, though it opens with a
+// bracket the way a procedural note such as "(Applause)" does (#40).
+static LIST_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\((?:\d{1,3}|[a-z]{1,3}|[ivxlIVXL]{1,6}|[A-Z])\)(?:\s|$)")
+        .expect("valid list item regex")
+});
+
 fn is_procedural_note(text: &str) -> bool {
-    (text.starts_with('(') && text.ends_with(')')) || (text.starts_with('[') && text.ends_with(']'))
+    !LIST_ITEM_RE.is_match(text)
+        && ((text.starts_with('(') && text.ends_with(')'))
+            || (text.starts_with('[') && text.ends_with(']')))
 }
 
 fn parse_sections(blocks: &[String]) -> Vec<HansardSection> {
@@ -974,6 +987,46 @@ Petition.
         ] {
             assert!(speakers.contains(speaker), "missing {speaker}");
         }
+    }
+
+    #[tokio::test]
+    async fn keeps_numbered_items_in_the_speech() {
+        // The 2009 sitting's Committee of the Whole House reads amendments
+        // item by item: "(a) by deleting paragraph (a) of subsection (2)".
+        let bytes = std::fs::read("fixtures/current/hansard_pdf_national_assembly_2009.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let sitting = parse_sitting(&text, "https://hansardna.parliament.go.ke/x").unwrap();
+        let contributions = contributions(&sitting);
+
+        let filed_as_notes: Vec<&str> = contributions
+            .iter()
+            .flat_map(|c| c.procedural_notes.iter())
+            .map(String::as_str)
+            .filter(|note| LIST_ITEM_RE.is_match(note))
+            .collect();
+        assert!(
+            filed_as_notes.is_empty(),
+            "items filed as notes: {filed_as_notes:?}"
+        );
+        assert!(contributions.iter().any(|c| {
+            c.content
+                .contains("(a) by deleting paragraph (a) of subsection (2)")
+        }));
+    }
+
+    #[test]
+    fn tells_numbered_items_from_procedural_notes() {
+        assert!(is_procedural_note("(Applause)"));
+        assert!(is_procedural_note("(Question put and agreed to)"));
+        assert!(is_procedural_note(
+            "[The Speaker (Hon. Kingi) left the Chair]"
+        ));
+        assert!(!is_procedural_note("(b) by deleting sub-clause (2)"));
+        assert!(!is_procedural_note("(iv) the Controller of Budget (CoB)"));
+        assert!(!is_procedural_note(
+            "(12) Hon. James Namatsi, Speaker. (Applause)"
+        ));
     }
 
     #[test]
