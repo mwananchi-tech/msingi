@@ -246,6 +246,27 @@ pub struct PostgresStore {
     pool: PgPool,
 }
 
+/// The advisory lock every migration run takes, so only one job migrates at
+/// a time. Any fixed number works.
+const MIGRATION_LOCK_KEY: i64 = 0x6d73_696e_6769;
+
+/// The one-row record of which migration script last ran. Created under the
+/// migration lock, since two concurrent `CREATE TABLE IF NOT EXISTS` race.
+const MIGRATION_RECORD_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS msingi_migrations (
+        id          INT         PRIMARY KEY CHECK (id = 1),
+        script_hash TEXT        NOT NULL,
+        applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+"#;
+
+/// Whether the recorded script is this build's.
+const MIGRATIONS_APPLIED_SQL: &str = r#"
+    SELECT coalesce(
+        (SELECT script_hash = md5($1) FROM msingi_migrations WHERE id = 1),
+        false)
+"#;
+
 impl PostgresStore {
     pub async fn connect(database_url: &str) -> Result<Self> {
         // persistent(false) on every query uses PostgreSQL's unnamed prepared statement slot,
@@ -934,8 +955,65 @@ impl PostgresStore {
 
 #[async_trait]
 impl DataStore for PostgresStore {
+    /// Bring the schema up to date, once per change to the migrations.
+    ///
+    /// Every pipeline command calls this on startup, and several jobs share
+    /// the database. Running the script each time took heavy table locks
+    /// (`ADD COLUMN IF NOT EXISTS` takes one even when the column exists),
+    /// so two starts, or a start and a long job, could deadlock (#171).
+    /// Now a start whose migrations already ran only reads one row. When the
+    /// script did change, it runs in one transaction under an advisory lock,
+    /// so only one job ever migrates at a time, and records its hash.
     async fn migrate(&self) -> Result<()> {
-        sqlx::raw_sql(MIGRATIONS).execute(&self.pool).await?;
+        // Unlocked fast path: read only. Creating the record table here
+        // would race with another start doing the same.
+        let recorded: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.msingi_migrations') IS NOT NULL")
+                .persistent(false)
+                .fetch_one(&self.pool)
+                .await?;
+        if recorded {
+            let applied: bool = sqlx::query_scalar(MIGRATIONS_APPLIED_SQL)
+                .persistent(false)
+                .bind(MIGRATIONS)
+                .fetch_one(&self.pool)
+                .await?;
+            if applied {
+                return Ok(());
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .persistent(false)
+            .bind(MIGRATION_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::Executor::execute(&mut *tx, MIGRATION_RECORD_SQL).await?;
+        // Another job may have migrated while this one waited for the lock.
+        let applied: bool = sqlx::query_scalar(MIGRATIONS_APPLIED_SQL)
+            .persistent(false)
+            .bind(MIGRATIONS)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !applied {
+            // A plain multi-statement string runs as a simple query, like
+            // `raw_sql`, but through the transaction.
+            sqlx::Executor::execute(&mut *tx, MIGRATIONS).await?;
+            sqlx::query(
+                r#"
+                INSERT INTO msingi_migrations (id, script_hash, applied_at)
+                VALUES (1, md5($1), now())
+                ON CONFLICT (id) DO UPDATE
+                    SET script_hash = EXCLUDED.script_hash, applied_at = now()
+                "#,
+            )
+            .persistent(false)
+            .bind(MIGRATIONS)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
