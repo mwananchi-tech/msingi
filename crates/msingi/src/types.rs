@@ -68,9 +68,9 @@ pub enum DataSource {
 impl Display for DataSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DataSource::MzalendoArchive => write!(f, "{}", crate::mzalendo::archive::BASE_URL),
-            DataSource::MzalendoCurrent => write!(f, "{}", crate::mzalendo::current::BASE_URL),
-            DataSource::Parliament => write!(f, "{}", crate::parliament::BASE_URL),
+            DataSource::MzalendoArchive => write!(f, "{}", crate::urls::MZALENDO_ARCHIVE),
+            DataSource::MzalendoCurrent => write!(f, "{}", crate::urls::MZALENDO_CURRENT),
+            DataSource::Parliament => write!(f, "{}", crate::urls::PARLIAMENT),
         }
     }
 }
@@ -186,4 +186,89 @@ pub struct Member {
     pub house: House,
     pub role: Option<String>,
     pub constituency: Option<String>,
+}
+
+#[cfg(any(feature = "parliament", all(feature = "archive", feature = "current")))]
+impl HansardSitting {
+    /// A sitting read from Parliament's own Hansard PDF. The PDF carries no
+    /// profile links or page summary; those come from the sitting's other
+    /// sources.
+    #[cfg(feature = "parliament")]
+    pub(crate) fn from_parliament_pdf(
+        sitting: crate::transcript::HansardSitting,
+        pdf_url: String,
+    ) -> Self {
+        let mut sitting = Self::from_current(sitting, pdf_url.clone());
+        sitting.source = DataSource::Parliament;
+        sitting.pdf_url = Some(pdf_url);
+        sitting
+    }
+
+    /// A sitting read from mzalendo's current site.
+    pub(crate) fn from_current(sitting: crate::transcript::HansardSitting, url: String) -> Self {
+        Self {
+            house: sitting.house,
+            date: sitting.date,
+            url,
+            session_type: sitting.session_type,
+            sections: sitting
+                .sections
+                .into_iter()
+                .map(HansardSection::from)
+                .collect(),
+            source: DataSource::MzalendoCurrent,
+            day_of_week: Some(sitting.day_of_week),
+            start_time: sitting.time,
+            end_time: None,
+            parliament_number: None,
+            session_number: None,
+            speaker_in_chair: None,
+            summary: sitting.summary,
+            sentiment: sitting.sentiment,
+            pdf_url: sitting.pdf_url,
+        }
+    }
+}
+
+impl From<crate::transcript::HansardSection> for HansardSection {
+    fn from(s: crate::transcript::HansardSection) -> Self {
+        Self {
+            section_type: s.section_type,
+            subsections: s
+                .subsections
+                .into_iter()
+                .map(HansardSubsection::from)
+                .collect(),
+            contributions: s
+                .contributions
+                .into_iter()
+                .map(Contribution::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<crate::transcript::HansardSubsection> for HansardSubsection {
+    fn from(s: crate::transcript::HansardSubsection) -> Self {
+        Self {
+            title: s.title,
+            contributions: s
+                .contributions
+                .into_iter()
+                .map(Contribution::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<crate::transcript::Contribution> for Contribution {
+    fn from(c: crate::transcript::Contribution) -> Self {
+        Self {
+            speaker_name: c.speaker_name,
+            speaker_role: None,
+            speaker_url: c.speaker_url,
+            content: c.content,
+            procedural_notes: c.procedural_notes,
+        }
+    }
 }

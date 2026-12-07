@@ -1581,7 +1581,7 @@ mod tests {
 
     #[test]
     fn applies_page_links_to_pdf_contributions_with_the_same_printed_name() {
-        use super::super::types::{Contribution, HansardSection, HansardSubsection};
+        use crate::transcript::{Contribution, HansardSection, HansardSubsection};
         let contribution = |name: &str, url: Option<&str>| Contribution {
             speaker_name: name.to_owned(),
             speaker_url: url.map(str::to_owned),

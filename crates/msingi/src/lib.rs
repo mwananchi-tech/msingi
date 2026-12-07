@@ -1,22 +1,43 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(
+    all(feature = "mzalendo", feature = "parliament", feature = "kenya-law"),
+    doc = include_str!("../README.md")
+)]
+//! Scrapers and parsers for Kenyan parliamentary records, from mzalendo,
+//! Parliament and Kenya Law.
+//!
+//! The full crate documentation is the README, which is included when every
+//! source feature is on (the default). A build with sources turned off leaves
+//! it out: its examples name all three scrapers. See the modules the features
+//! you chose enable, or the README in the repository.
 
 pub mod dates;
+#[cfg(any(feature = "current", feature = "parliament"))]
 pub mod hansard_pdf;
+#[cfg(feature = "kenya-law")]
 pub mod kenya_law;
+#[cfg(any(feature = "mzalendo", feature = "archive", feature = "current"))]
 pub mod mzalendo;
+#[cfg(feature = "parliament")]
 pub mod parliament;
 pub mod slug;
 pub mod source;
+pub mod transcript;
 pub mod types;
+mod urls;
 
+#[cfg(any(feature = "current", feature = "parliament"))]
 pub use hansard_pdf::HansardPdfCover;
+#[cfg(feature = "kenya-law")]
 pub use kenya_law::types::KenyaLawBill;
+#[cfg(all(feature = "archive", feature = "current"))]
 pub use mzalendo::unified::scraper::{MzalendoHansardScraper, MzalendoScraperError};
+#[cfg(all(feature = "archive", feature = "current"))]
 pub use mzalendo::unified::types::{
     Bill, BillDocument, BillDocumentKind, BillStage, BillStageKind, BillTrackerEntry,
     BillTrackerPage, MemberProfile, ParliamentaryActivity, SittingListOptions, StandingEnd,
     VoteRecord,
 };
+#[cfg(feature = "parliament")]
 pub use parliament::types::{
     CommitteeDetail, CommitteeMember, CommitteeReport, CommitteeRole, ParliamentCommittee,
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,

@@ -10,11 +10,10 @@ use regex::Regex;
 
 use serde::{Deserialize, Serialize};
 
-// The transcript types are still mzalendo's current-site shapes, which the
-// unified types convert from. Shared transcript types come with #132.
-use crate::mzalendo::current::types::{
-    Contribution, HansardSection, HansardSitting, HansardSubsection, House,
-};
+// The transcript is built in the current site's shapes, which the unified
+// types convert from; they are shared with the PDF reader via `transcript`.
+use crate::transcript::{Contribution, HansardSection, HansardSitting, HansardSubsection};
+use crate::types::House;
 
 /// What a Hansard PDF's first page says about its sitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

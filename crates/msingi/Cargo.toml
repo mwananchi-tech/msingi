@@ -9,20 +9,44 @@ categories.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+default = ["mzalendo", "parliament", "kenya-law"]
+
+# mzalendo is two sites behind one facade, so the facade needs both.
+mzalendo = ["archive", "current"]
+archive = ["dep:futures", "dep:log", "dep:reqwest", "dep:scraper"]
+current = [
+    "dep:futures",
+    "dep:log",
+    "dep:pdf-inspector",
+    "dep:reqwest",
+    "dep:scraper",
+    "dep:tokio",
+]
+parliament = [
+    "dep:log",
+    "dep:pdf-inspector",
+    "dep:reqwest",
+    "dep:scraper",
+    "dep:serde_json",
+    "dep:tokio",
+]
+kenya-law = ["dep:log", "dep:reqwest", "dep:scraper", "dep:tokio"]
+
 [dependencies]
 async-trait = "0.1"
 chrono = { version = "0.4.44", features = ["serde"] }
-futures = "0.3.32"
-log = "0.4.22"
-pdf-inspector = "1.17.0"
+futures = { version = "0.3.32", optional = true }
+log = { version = "0.4.22", optional = true }
+pdf-inspector = { version = "1.17.0", optional = true }
 regex = "1.11.1"
-reqwest = { version = "0.13.4", features = ["stream"] }
+reqwest = { version = "0.13.4", features = ["stream"], optional = true }
 schemars = "1.2.1"
-scraper = "0.27.0"
+scraper = { version = "0.27.0", optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 thiserror = "2.0.18"
-tokio = { version = "1.49.0", features = ["macros", "rt", "time"] }
+tokio = { version = "1.49.0", features = ["macros", "rt", "time"], optional = true }
 # Generates TypeScript bindings for the raw_json contract that Bunge Hub
 # consumes. Structs are the source of truth; `cargo test` regenerates
 # bindings/, `make sync-types` propagates them to the web app.
