@@ -2,7 +2,7 @@
 
 > Formerly known as **odnelazm**.
 
-_Msingi_ is Swahili for "foundation". It is an open data engine for the Parliament of Kenya (National Assembly and Senate): it collects records from several public sources, turns them into structured transcripts, members, bills and topics, and stores them in PostgreSQL for apps, researchers and LLM clients to build on. [Bunge Hub](https://github.com/mwananchi-tech/bunge-hub) is one of the apps built on it.
+_Msingi_ is Swahili for "foundation". It is an open data engine for the Parliament of Kenya (National Assembly and Senate): it collects records from several public sources, turns them into structured transcripts, members, bills and topics, and stores them in PostgreSQL for apps, researchers and LLM clients to build on. [Bunge Hub](https://github.com/mwananchi-tech/bunge-hub) and [Bunge Graph](https://github.com/mwananchi-tech/bunge-graph) are apps built on it.
 
 It started as a scraper for [mzalendo.com](https://mzalendo.com) (the old name, odnelazm, is "mzalendo" spelled backwards). Mzalendo is still a major source, but no longer the only one.
 
