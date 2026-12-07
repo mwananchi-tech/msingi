@@ -1,84 +1,58 @@
-//! The prompt templates in `prompts.md`, filled in by their callers.
+//! The prompt templates in `prompts/`, one file each, filled in by their
+//! callers.
 //!
-//! Prose lives in the markdown file so a prompt can be read and edited as text,
-//! not as a `format!` string in Rust. This module only parses that file and
-//! substitutes values; it holds no prompt of its own.
+//! Prose lives in the markdown files so a prompt can be read and edited as
+//! text, not as a `format!` string in Rust. This module only embeds those
+//! files and substitutes values; it holds no prompt of its own.
 //!
-//! The rules are the ones `prompts.md` documents: a `## name` heading starts a
-//! prompt and the first fenced block under it is its template; `{{placeholder}}`
-//! is filled by the caller; a line that is only a placeholder disappears when
-//! its value is empty, which is how optional lines are written.
+//! The rules are the ones `prompts/README.md` documents: a file is the
+//! template as sent; `{{placeholder}}` is filled by the caller; a line that is
+//! only a placeholder disappears when its value is empty, which is how
+//! optional lines are written.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+/// Every template, by name. The name is the file's name without `.md`.
+const TEMPLATES: [(&str, &str); 6] = [
+    (
+        "member-contribution",
+        include_str!("../prompts/member-contribution.md"),
+    ),
+    (
+        "topic-appearance",
+        include_str!("../prompts/topic-appearance.md"),
+    ),
+    (
+        "bill-appearance",
+        include_str!("../prompts/bill-appearance.md"),
+    ),
+    ("bill-journey", include_str!("../prompts/bill-journey.md")),
+    ("sitting", include_str!("../prompts/sitting.md")),
+    (
+        "news-relevance",
+        include_str!("../prompts/news-relevance.md"),
+    ),
+];
 
-/// Every template, keyed by its `##` heading.
-static TEMPLATES: LazyLock<BTreeMap<&'static str, &'static str>> =
-    LazyLock::new(|| parse(include_str!("../prompts.md")));
+/// The template called `name`, without the newlines that end its file.
+fn template(name: &str) -> Option<&'static str> {
+    TEMPLATES
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, text)| text.trim_matches('\n'))
+}
 
 /// Fill in `name` with `vars` and return the prompt.
 ///
-/// Panics when `prompts.md` has no such prompt, or when the template names a
+/// Panics when `prompts/` has no such prompt, or when the template names a
 /// placeholder that `vars` does not carry: both are programming errors that a
 /// test should catch before a run, and a wrong prompt should never reach a model.
 pub(crate) fn render(name: &str, vars: &[(&str, &str)]) -> String {
-    let Some(template) = TEMPLATES.get(name) else {
+    let Some(template) = template(name) else {
         panic!(
-            "no prompt named `{name}` in prompts.md; it has: {:?}",
-            TEMPLATES.keys().collect::<Vec<_>>()
+            "no prompt named `{name}` in prompts/; it has: {:?}",
+            TEMPLATES.iter().map(|(name, _)| *name).collect::<Vec<_>>()
         );
     };
     render_template(template, vars, name)
-}
-
-/// Read the `## name` sections of `markdown` and the first fenced block under
-/// each. Headings inside a fence belong to the prompt, not to this file.
-fn parse(markdown: &'static str) -> BTreeMap<&'static str, &'static str> {
-    let mut templates = BTreeMap::new();
-    let mut current: Option<&'static str> = None;
-    let mut pos = 0;
-
-    while pos < markdown.len() {
-        let end = line_end_at(markdown, pos);
-        let line = &markdown[pos..end];
-
-        if let Some(name) = line.strip_prefix("## ") {
-            current = Some(name.trim());
-        } else if let Some(name) = current
-            && line.trim_start().starts_with("```")
-        {
-            let (body, close) = fenced_block(markdown, end);
-            templates.insert(name, body);
-            current = None;
-            pos = close;
-            continue;
-        }
-
-        pos = end + 1;
-    }
-
-    templates
-}
-
-/// The body of the fenced block opening on the line ending at `open`, and the
-/// offset of its closing fence.
-fn fenced_block(markdown: &'static str, open: usize) -> (&'static str, usize) {
-    let body_start = (open + 1).min(markdown.len());
-    let mut close = body_start;
-    while close < markdown.len() {
-        let end = line_end_at(markdown, close);
-        if markdown[close..end].trim_start().starts_with("```") {
-            break;
-        }
-        close = (end + 1).min(markdown.len());
-    }
-    (markdown[body_start..close].trim_matches('\n'), close)
-}
-
-fn line_end_at(text: &str, from: usize) -> usize {
-    text[from..]
-        .find('\n')
-        .map(|offset| from + offset)
-        .unwrap_or(text.len())
 }
 
 /// Substitute `vars` into `template`. A line holding nothing but a placeholder
@@ -135,8 +109,8 @@ fn lookup<'a>(vars: &[(&str, &'a str)], key: &str, name: &str) -> &'a str {
 mod tests {
     use super::*;
 
-    /// The prompts the pipeline renders. A rename in `prompts.md`, or a new
-    /// prompt added without a section, fails here rather than at run time.
+    /// The prompts the pipeline renders. A renamed or missing file fails here
+    /// rather than at run time.
     const USED: [&str; 6] = [
         "member-contribution",
         "topic-appearance",
@@ -149,22 +123,40 @@ mod tests {
     #[test]
     fn every_prompt_the_pipeline_uses_has_a_template() {
         for name in USED {
-            let template = TEMPLATES
-                .get(name)
-                .unwrap_or_else(|| panic!("prompts.md has no `## {name}` section"));
-            assert!(!template.trim().is_empty(), "`## {name}` is empty");
+            let text = template(name).unwrap_or_else(|| panic!("prompts/ has no `{name}.md`"));
+            assert!(!text.trim().is_empty(), "`{name}.md` is empty");
+        }
+    }
+
+    #[test]
+    fn every_prompt_file_is_embedded() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        for entry in std::fs::read_dir(&dir).expect("prompts/ is readable") {
+            let path = entry.expect("readable entry").path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name == "README.md" {
+                continue;
+            }
+            let stem = name
+                .strip_suffix(".md")
+                .unwrap_or_else(|| panic!("prompts/{name} is not a .md file"));
             assert!(
-                !template.contains("```"),
-                "`## {name}` kept a fence, so the block was not closed"
+                template(stem).is_some(),
+                "prompts/{name} is not in TEMPLATES, so nothing can render it"
             );
         }
     }
 
     #[test]
     fn headings_inside_a_template_stay_in_the_template() {
-        // The sitting prompt asks for `## Bills and Legislation` sections.
-        assert!(TEMPLATES["sitting"].contains("## Bills and Legislation"));
-        assert!(!TEMPLATES.contains_key("Bills and Legislation"));
+        // The sitting prompt asks the model for `## Bills and Legislation`.
+        assert!(
+            template("sitting")
+                .unwrap()
+                .contains("## Bills and Legislation")
+        );
     }
 
     #[test]

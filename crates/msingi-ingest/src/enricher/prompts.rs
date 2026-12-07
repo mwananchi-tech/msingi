@@ -217,7 +217,7 @@ mod tests {
     }
 
     /// Rendering panics on a placeholder the caller does not supply, so every
-    /// builder is exercised: a renamed placeholder in `prompts.md` fails here,
+    /// builder is exercised: a renamed placeholder in `prompts/` fails here,
     /// not halfway through a nightly enrich run.
     #[test]
     fn every_builder_fills_its_template() {
