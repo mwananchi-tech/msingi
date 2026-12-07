@@ -52,6 +52,7 @@ jobs:
       - name: Refresh from Parliament
         env:
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          DB_SIZE_LIMIT_MB: ${{ vars.ENRICH_DB_SIZE_LIMIT_MB }}
           LOOKBACK_DAYS: ${{ inputs.lookback_days || 60 }}
         run: |
           set -u

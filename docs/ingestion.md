@@ -64,6 +64,15 @@ A sitting already read from Parliament is skipped, and `ingest --refresh-existin
 
 On the September to October 2026 test database: 35 attached sittings, 34 read the same, and NA 22 October differed. Parliament's corrected edition fixes spellings ("Funyula"), joins split headings, and, with the heading fix below, yields 5 bill mentions where mzalendo's copy gave 1.
 
+### Database size (`DB_SIZE_LIMIT_MB`)
+
+Every pipeline command checks the database before it migrates (#179):
+
+- **Read-only database.** If it refuses writes (`default_transaction_read_only = on`, which Supabase turns on when a project outgrows its plan's disk), the command stops with an error that says so. It does not fail later on its first write.
+- **Near the limit.** With `--db-size-limit-mb` / `DB_SIZE_LIMIT_MB` set to the plan's disk limit in megabytes, it warns from 80% of that limit.
+
+In GitHub Actions both messages are also annotations on the run. The scheduled workflows read the limit from the `ENRICH_DB_SIZE_LIMIT_MB` repository variable; if it is unset, only the read-only check runs.
+
 ### Joint sittings (`merge-joint-sittings`)
 
 A joint sitting of the National Assembly and the Senate, such as the President's State of the Nation address, is one sitting and is held as one, with `house = 'Joint Sitting'` (`House::Joint`, serialized `joint`) (#174).

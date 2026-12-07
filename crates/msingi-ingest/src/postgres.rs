@@ -96,6 +96,38 @@ type PendingYoutubeRow = (
     Option<String>,
 );
 
+/// How full the database is, from [`PostgresStore::storage_health`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageHealth {
+    pub size_bytes: u64,
+    pub read_only: bool,
+}
+
+impl StorageHealth {
+    /// What to say about it, given the plan's disk limit in megabytes: an
+    /// error when writes are refused, a warning from 80% of the limit.
+    pub fn verdict(&self, limit_mb: Option<u64>) -> StorageVerdict {
+        let size_mb = self.size_bytes / 1_000_000;
+        if self.read_only {
+            return StorageVerdict::ReadOnly { size_mb };
+        }
+        match limit_mb {
+            Some(limit_mb) if limit_mb > 0 && size_mb * 100 >= limit_mb * 80 => {
+                StorageVerdict::NearLimit { size_mb, limit_mb }
+            }
+            _ => StorageVerdict::Ok,
+        }
+    }
+}
+
+/// See [`StorageHealth::verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageVerdict {
+    Ok,
+    NearLimit { size_mb: u64, limit_mb: u64 },
+    ReadOnly { size_mb: u64 },
+}
+
 /// One day's copies of a joint sitting, folded into `survivor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JointSittingMerge {
@@ -451,6 +483,22 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+
+    /// The database's size in bytes and whether it refuses writes. Supabase
+    /// turns on `default_transaction_read_only` when a project outgrows its
+    /// plan's disk, and every write then fails (#179).
+    pub async fn storage_health(&self) -> Result<StorageHealth> {
+        let (size_bytes, read_only): (i64, String) = sqlx::query_as(
+            "SELECT pg_database_size(current_database()), current_setting('default_transaction_read_only')",
+        )
+        .persistent(false)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(StorageHealth {
+            size_bytes: size_bytes.max(0) as u64,
+            read_only: read_only == "on",
+        })
     }
 
     /// Fold every copy of a joint sitting into one sitting per day (#174).
@@ -3659,6 +3707,28 @@ mod tests {
         assert!(SOURCE_IDENTITY_MIGRATION.contains("INSERT INTO member_sources"));
         assert!(SOURCE_IDENTITY_MIGRATION.contains("external_key, source_url, normalized_url"));
         assert!(SOURCE_IDENTITY_MIGRATION.contains("ON CONFLICT DO NOTHING"));
+    }
+
+    #[test]
+    fn storage_verdicts() {
+        use crate::postgres::{StorageHealth, StorageVerdict};
+        let health = |mb: u64, read_only| StorageHealth {
+            size_bytes: mb * 1_000_000,
+            read_only,
+        };
+        assert_eq!(
+            health(883, true).verdict(Some(500)),
+            StorageVerdict::ReadOnly { size_mb: 883 }
+        );
+        assert_eq!(
+            health(400, false).verdict(Some(500)),
+            StorageVerdict::NearLimit {
+                size_mb: 400,
+                limit_mb: 500
+            }
+        );
+        assert_eq!(health(399, false).verdict(Some(500)), StorageVerdict::Ok);
+        assert_eq!(health(9_000, false).verdict(None), StorageVerdict::Ok);
     }
 
     #[test]

@@ -19,6 +19,6 @@ pub mod youtube;
 pub use embed::Embedder;
 pub use error::{IngestError, Result};
 pub use pipeline::{IngestPipeline, IngestStats};
-pub use postgres::PostgresStore;
+pub use postgres::{PostgresStore, StorageHealth, StorageVerdict};
 pub use store::DataStore;
 pub use summarize::{Summarizer, SummaryContext};

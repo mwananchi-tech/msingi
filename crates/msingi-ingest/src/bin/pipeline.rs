@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future;
 use msingi::MzalendoHansardScraper;
 use msingi_ingest::{
-    DataStore, IngestPipeline,
+    DataStore, IngestPipeline, StorageVerdict,
     enricher::{
         ChatCompletionsSummarizer,
         guard::{BatchGuard, StopReason, fetch_with_retry},
@@ -34,6 +34,13 @@ struct Cli {
     /// each batch. Omitting this flag disables metrics; ingestion is unaffected.
     #[arg(long, env = "METRICS_URL")]
     metrics_url: Option<String>,
+
+    /// The database plan's disk limit in megabytes (500 on Supabase's free
+    /// plan). From 80% of it, every run logs a warning, as a GitHub Actions
+    /// annotation too, so the database is not found full when writes stop.
+    /// Empty means unset, as an unset Actions variable passes it.
+    #[arg(long, env = "DB_SIZE_LIMIT_MB")]
+    db_size_limit_mb: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -1759,6 +1766,54 @@ fn parse_date(s: &str) -> Result<NaiveDate, String> {
 }
 
 /// Parse the flags, connect and migrate, then run the subcommand.
+fn parse_size_limit(value: &str) -> Result<Option<u64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("expected megabytes, got {value:?}"))
+}
+
+/// Stop with a clear message when the database refuses writes, and warn as
+/// it nears its plan's disk limit (#179). Inside GitHub Actions the message
+/// is also an annotation on the run.
+async fn check_storage(store: &PostgresStore, limit_mb: Option<u64>) {
+    let health = match store.storage_health().await {
+        Ok(health) => health,
+        Err(e) => {
+            log::warn!("Could not read the database's size: {e}");
+            return;
+        }
+    };
+    let in_actions = std::env::var_os("GITHUB_ACTIONS").is_some();
+    match health.verdict(limit_mb) {
+        StorageVerdict::Ok => {}
+        StorageVerdict::NearLimit { size_mb, limit_mb } => {
+            let message = format!(
+                "The database is {size_mb} MB, {}% of its {limit_mb} MB limit. Writes stop when it is full.",
+                size_mb * 100 / limit_mb
+            );
+            log::warn!("{message}");
+            if in_actions {
+                println!("::warning title=Database nearly full::{message}");
+            }
+        }
+        StorageVerdict::ReadOnly { size_mb } => {
+            let message = format!(
+                "The database is read-only (default_transaction_read_only = on) at {size_mb} MB. Supabase does this when a project outgrows its plan's disk; free space or upgrade the plan before running the pipeline."
+            );
+            log::error!("{message}");
+            if in_actions {
+                println!("::error title=Database is read-only::{message}");
+            }
+            process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::Builder::new()
@@ -1773,6 +1828,13 @@ async fn main() {
             log::error!("DB connect failed: {e}");
             process::exit(1);
         });
+
+    let size_limit_mb = parse_size_limit(cli.db_size_limit_mb.as_deref().unwrap_or_default())
+        .unwrap_or_else(|e| {
+            log::error!("Invalid --db-size-limit-mb: {e}");
+            process::exit(1);
+        });
+    check_storage(&store, size_limit_mb).await;
 
     store.migrate().await.unwrap_or_else(|e| {
         log::error!("Migration failed: {e}");
