@@ -821,7 +821,8 @@ mod tests {
             "/democracy-tools/hansard/document/",
             "/democracy-tools/hansard/not-a-sitting/",
         ] {
-            let identity = SittingSourceIdentity::from_observation(DataSource::MzalendoCurrent, url);
+            let identity =
+                SittingSourceIdentity::from_observation(DataSource::MzalendoCurrent, url);
             assert_eq!(identity.external_key, None, "unexpected key for {url}");
         }
     }
@@ -845,8 +846,10 @@ mod tests {
 
     #[test]
     fn current_member_profile_routes_share_external_key() {
-        let legacy =
-            MemberSourceIdentity::from_observation(DataSource::MzalendoCurrent, "/person/example-member/");
+        let legacy = MemberSourceIdentity::from_observation(
+            DataSource::MzalendoCurrent,
+            "/person/example-member/",
+        );
         let current = MemberSourceIdentity::from_observation(
             DataSource::MzalendoCurrent,
             "/mps-performance/national-assembly/13th-parliament/example-member/",
@@ -858,8 +861,10 @@ mod tests {
 
     #[test]
     fn archive_member_relative_and_absolute_urls_share_identity() {
-        let relative =
-            MemberSourceIdentity::from_observation(DataSource::MzalendoArchive, "/person/example-member/");
+        let relative = MemberSourceIdentity::from_observation(
+            DataSource::MzalendoArchive,
+            "/person/example-member/",
+        );
         let absolute = MemberSourceIdentity::from_observation(
             DataSource::MzalendoArchive,
             "https://info.mzalendo.com/person/example-member/?ref=list",

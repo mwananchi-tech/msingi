@@ -114,10 +114,12 @@ pub(crate) fn sitting_url(source: DataSource, input: &str) -> String {
         DataSource::MzalendoCurrent if input.starts_with('/') => {
             format!("{CURRENT_BASE}{}", input.trim_end_matches('/'))
         }
-        DataSource::MzalendoCurrent if CURRENT_DOCUMENT_ID.is_match(input.trim_matches('/')) => format!(
-            "{CURRENT_BASE}{CURRENT_HANSARD_PATH}document/{}",
-            input.trim_matches('/')
-        ),
+        DataSource::MzalendoCurrent if CURRENT_DOCUMENT_ID.is_match(input.trim_matches('/')) => {
+            format!(
+                "{CURRENT_BASE}{CURRENT_HANSARD_PATH}document/{}",
+                input.trim_matches('/')
+            )
+        }
         DataSource::MzalendoCurrent => format!(
             "{CURRENT_BASE}{CURRENT_HANSARD_PATH}{}",
             input.trim_matches('/')
@@ -183,10 +185,16 @@ mod tests {
     #[test]
     fn sitting_urls_and_paths_still_resolve() {
         let current = "https://mzalendo.com/democracy-tools/hansard/document/3409/";
-        assert_eq!(resolve(current), (DataSource::MzalendoCurrent, current.to_string()));
+        assert_eq!(
+            resolve(current),
+            (DataSource::MzalendoCurrent, current.to_string())
+        );
 
         let archive = "https://info.mzalendo.com/hansard/sitting/senate/2020-12-29-14-30-00";
-        assert_eq!(resolve(archive), (DataSource::MzalendoArchive, archive.to_string()));
+        assert_eq!(
+            resolve(archive),
+            (DataSource::MzalendoArchive, archive.to_string())
+        );
         assert_eq!(
             resolve("/hansard/sitting/senate/2020-12-29-14-30-00"),
             (DataSource::MzalendoArchive, archive.to_string())
