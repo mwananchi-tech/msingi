@@ -1,43 +1,167 @@
+<!-- The code blocks in this file are compiled as doctests: lib.rs includes it as the
+     crate's top-level doc. Keep them marked `rust,no_run`, because they call live
+     sources and CI runs offline. -->
+
 # msingi
 
-The core library of [msingi](../../README.md) (formerly odnelazm): scrapers and parsers for Kenyan parliamentary records. Current sitting metadata and PDF links are discovered through Mzalendo, while transcript content is extracted deterministically from the official PDF. Archived sittings continue to use the archive HTML parser.
+The core library of [msingi](https://github.com/mwananchi-tech/msingi) (formerly odnelazm): scrapers and parsers for Kenyan parliamentary records. It reads three sources, and each has its own scraper.
 
-Source routing is automatic: archive (`info.mzalendo.com`) is used for sittings before 2013-03-28, current (`mzalendo.com`) for those after, and both are merged in parallel for ranges that span the cutoff.
+| Source | Scraper | What it reads |
+|---|---|---|
+| [mzalendo.com](https://mzalendo.com) and its archive at [info.mzalendo.com](https://info.mzalendo.com) | `msingi::mzalendo::MzalendoHansardScraper` | Hansard sittings and transcripts, member lists and profiles, the bill tracker |
+| [parliament.go.ke](https://www.parliament.go.ke) | `msingi::parliament::ParliamentScraper` | Each House's Hansard PDFs and the transcripts in them, its Hansard repositories back to 1995, and committees with their members and reports |
+| [kenyalaw.org](https://kenyalaw.org) | `msingi::kenya_law::KenyaLawScraper` | Every bill both Houses have published since 2013 |
 
-Current Hansard PDFs are classified and extracted in-process with the pure-Rust `pdf-inspector` crate. PDFs containing pages that require OCR are rejected explicitly.
+Where the data is the same, the scrapers return the same types: a transcript is a `HansardSitting` whichever source read it. Most types are re-exported at the crate root. The [source traits](#source-traits) let code work with any scraper that offers a kind of data.
 
-## Usage
+## mzalendo
 
-```rust
-use msingi::{HansardScraper, House, SittingListOptions};
+Mzalendo publishes current records on mzalendo.com and keeps older ones on info.mzalendo.com. `MzalendoHansardScraper` reads both and routes by date: sittings before 2013-03-28 come from the archive site, later ones from mzalendo.com, and a date range that spans the cutoff is read from both in parallel and merged.
 
-let scraper = HansardScraper::new()?;
+For a current sitting, mzalendo gives the listing and the link to the official Hansard PDF. The transcript is extracted from that PDF in-process with the pure-Rust `pdf-inspector` crate. A PDF with pages that need OCR is rejected rather than guessed at. Archived sittings are parsed from the archive site's HTML.
 
-// List recent sittings (current source, page 1)
-let listings = scraper.list_sittings(SittingListOptions::default()).await?;
+```rust,no_run
+use msingi::mzalendo::MzalendoHansardScraper;
+use msingi::{House, SittingListOptions};
 
-// List sittings in a date range (auto-routed)
-let listings = scraper.list_sittings(SittingListOptions {
-    start_date: Some("2023-01-01".parse()?),
-    end_date: Some("2023-12-31".parse()?),
-    house: Some(House::Senate),
-    ..Default::default()
-}).await?;
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let scraper = MzalendoHansardScraper::new()?;
 
-// Fetch a sitting transcript (source detected from URL or slug)
-let sitting = scraper.get_sitting("thursday-12th-february-2026-afternoon-sitting-2438").await?;
-let sitting = scraper.get_sitting("https://info.mzalendo.com/hansard/sitting/senate/2020-12-29-14-30-00").await?;
+    // List recent sittings (current source, page 1)
+    let listings = scraper.list_sittings(SittingListOptions::default()).await?;
 
-// List members
-let members = scraper.list_members(House::NationalAssembly, "13th-parliament", 1).await?;
+    // A date range that spans 2013-03-28 is read from both sites and merged
+    let listings = scraper.list_sittings(SittingListOptions {
+        start_date: Some("2010-01-01".parse()?),
+        end_date: Some("2014-12-31".parse()?),
+        house: Some(House::Senate),
+        ..Default::default()
+    })
+    .await?;
 
-// Fetch all members from both houses in parallel
-let all = scraper.list_all_members_all_houses("13th-parliament").await?;
+    // Fetch a sitting transcript (source detected from URL or slug)
+    let sitting = scraper
+        .get_sitting("thursday-12th-february-2026-afternoon-sitting-2438")
+        .await?;
 
-// Fetch a member profile
-let profile = scraper.get_member_profile(
-    "https://mzalendo.com/mps-performance/national-assembly/13th-parliament/boss-gladys-jepkosgei/",
-    false, // all_activity
-    false, // all_bills
-).await?;
+    // List members
+    let members = scraper
+        .list_members(House::NationalAssembly, "13th-parliament", 1)
+        .await?;
+
+    // Fetch all members from both houses in parallel
+    let all = scraper.list_all_members_all_houses("13th-parliament").await?;
+
+    // Fetch a member profile
+    let profile = scraper
+        .get_member_profile(
+            "https://mzalendo.com/mps-performance/national-assembly/13th-parliament/boss-gladys-jepkosgei/",
+            false, // all_activity
+            false, // all_bills
+        )
+        .await?;
+
+    // One page of the bill tracker
+    let tracker = scraper.list_tracker_bills(1).await?;
+
+    Ok(())
+}
 ```
+
+## Parliament
+
+Parliament publishes each House's Hansard as a paged list of PDFs on parliament.go.ke, and keeps every report in two Hansard repositories, back to 1995 for the National Assembly and 2013 for the Senate. It also publishes each committee's members and reports. The site shows only the sitting Parliament's committees, so `fetch_committees` refuses any other.
+
+```rust,no_run
+use msingi::parliament::{ParliamentScraper, current_parliament};
+use msingi::House;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let scraper = ParliamentScraper::new()?;
+    let parliament = current_parliament();
+
+    // Every Hansard PDF the National Assembly lists for the sitting Parliament
+    let hansards = scraper
+        .fetch_hansard_listings(House::NationalAssembly, parliament)
+        .await?;
+
+    // The transcript in one of those PDFs
+    if let Some(listing) = hansards.listings.first() {
+        let sitting = scraper.fetch_transcript(&listing.pdf_url).await?;
+    }
+
+    // The National Assembly's committees, then the members and reports of one
+    let committees = scraper
+        .fetch_committees(House::NationalAssembly, parliament)
+        .await?;
+    let committee = scraper.fetch_committee(&committees[0]).await?;
+
+    // Every report in the Senate's Hansard repository
+    let repository = scraper.fetch_repository_hansards(House::Senate).await?;
+
+    Ok(())
+}
+```
+
+## Kenya Law
+
+Kenya Law lists every bill both Houses have published since 2013. `KenyaLawScraper` reads that listing. Each bill comes back with its title, House and year, and a link that stays the same across the bill's versions.
+
+```rust,no_run
+use msingi::kenya_law::KenyaLawScraper;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let scraper = KenyaLawScraper::new()?;
+
+    // Every bill both Houses have published since 2013
+    let bills = scraper.fetch_bills().await?;
+
+    for bill in &bills {
+        println!("{} ({})", bill.title, bill.year);
+    }
+
+    Ok(())
+}
+```
+
+## Source traits
+
+`msingi::source` holds one trait per kind of data. A scraper implements the traits for the data it has, so code that needs only "something that lists bills" does not have to name a site.
+
+| Trait | Gives | `MzalendoHansardScraper` | `ParliamentScraper` | `KenyaLawScraper` |
+|---|---|---|---|---|
+| `Source` | A key and a name for logs and run records | yes | yes | yes |
+| `TranscriptSource` | A sitting's transcript | yes | yes | |
+| `HansardPdfSource` | A House's Hansard PDF list, and the cover page of one PDF | | yes | |
+| `MemberSource` | A House's members | yes | | |
+| `CommitteeSource` | A House's committees, each with its members and reports | | yes | |
+| `BillListSource` | A list of bills | yes | | yes |
+
+```rust,no_run
+use msingi::kenya_law::KenyaLawScraper;
+use msingi::mzalendo::MzalendoHansardScraper;
+use msingi::source::{BillListSource, SourceError};
+
+// Counts the bills from any scraper that implements BillListSource.
+async fn count_bills(source: &impl BillListSource) -> Result<usize, SourceError> {
+    Ok(source.listed_bills().await?.len())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Both scrapers implement BillListSource, so the same function serves both.
+    let from_tracker = count_bills(&MzalendoHansardScraper::new()?).await?;
+    let from_kenya_law = count_bills(&KenyaLawScraper::new()?).await?;
+
+    println!("{from_tracker} bills on the tracker, {from_kenya_law} on Kenya Law");
+
+    Ok(())
+}
+```
+
+A parameter can also take `&dyn BillListSource` when the scraper is chosen at run time.
+
+Each scraper has its own error type: `msingi::mzalendo::MzalendoScraperError`, `msingi::parliament::ScraperError` and `msingi::kenya_law::ScraperError`. The trait methods return `msingi::source::SourceError`, which wraps all three, so code written against a trait handles one error type.

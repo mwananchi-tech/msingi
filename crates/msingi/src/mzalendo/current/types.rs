@@ -54,14 +54,7 @@ pub struct Contribution {
     pub procedural_notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Member {
-    pub name: String,
-    pub url: String,
-    pub house: House,
-    pub role: Option<String>,
-    pub constituency: Option<String>,
-}
+pub use crate::types::Member;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bill {
@@ -245,14 +238,4 @@ pub struct MemberProfile {
     pub voting_patterns: Vec<VoteRecord>,
     pub activity: Vec<ParliamentaryActivity>,
     pub activity_pages: u32,
-}
-
-/// What a Hansard PDF's first page says about its sitting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct HansardPdfCover {
-    pub house: House,
-    pub date: NaiveDate,
-    /// When the House met ("The House met at 2.30 p.m."), if printed.
-    pub start_time: Option<NaiveTime>,
 }

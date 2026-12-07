@@ -1,7 +1,7 @@
 use chrono::{NaiveDate, Timelike};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future;
-use msingi::HansardScraper;
+use msingi::MzalendoHansardScraper;
 use msingi_ingest::{
     DataStore, IngestPipeline,
     enricher::{
@@ -48,6 +48,102 @@ enum Command {
     /// Attach the Hansard PDFs Parliament lists on parliament.go.ke to the
     /// sittings they record. Needs no LLM.
     ParliamentSources(ParliamentSourcesCmd),
+    /// Rebuild speakers, bill mentions and topics from the transcripts
+    /// already stored, without fetching anything. Use after changing
+    /// extraction.
+    Reextract(ReextractCmd),
+    /// Make Parliament's own PDF the transcript of each held sitting it is
+    /// attached to (run parliament-sources first). Needs no LLM.
+    ParliamentTranscripts(ParliamentTranscriptsCmd),
+}
+
+#[derive(Args)]
+struct ParliamentTranscriptsCmd {
+    /// Parliament whose sittings to read
+    #[arg(long, default_value = "13th-parliament")]
+    parliament: String,
+
+    /// Also add the sittings only Parliament lists: PDFs for a House and day
+    /// we hold no sitting for. Limit it with --start-date and --end-date.
+    #[arg(long)]
+    add_missing: bool,
+
+    /// With --add-missing, only PDFs from this date (YYYY-MM-DD)
+    #[arg(long)]
+    start_date: Option<NaiveDate>,
+
+    /// With --add-missing, only PDFs up to this date (YYYY-MM-DD)
+    #[arg(long)]
+    end_date: Option<NaiveDate>,
+
+    /// Read and compare without writing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl ParliamentTranscriptsCmd {
+    async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
+            log::error!("parliament-transcripts: could not build the scraper: {e}");
+            process::exit(1);
+        });
+        let mut failed = false;
+        match pipeline
+            .ingest_parliament_transcripts(&scraper, &self.parliament)
+            .await
+        {
+            Ok(stats) => log::info!("parliament-transcripts: {stats}"),
+            Err(error) => {
+                log::error!("parliament-transcripts failed: {error}");
+                failed = true;
+            }
+        }
+        if self.add_missing {
+            match pipeline
+                .add_parliament_sittings(&scraper, &self.parliament, self.start_date, self.end_date)
+                .await
+            {
+                Ok(stats) => log::info!("parliament-transcripts: new sittings: {stats}"),
+                Err(error) => {
+                    log::error!("parliament-transcripts: new sittings failed: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            process::exit(1);
+        }
+    }
+}
+
+#[derive(Args)]
+struct ReextractCmd {
+    /// Only sittings from this date (YYYY-MM-DD)
+    #[arg(long)]
+    start_date: Option<NaiveDate>,
+
+    /// Only sittings up to this date (YYYY-MM-DD)
+    #[arg(long)]
+    end_date: Option<NaiveDate>,
+
+    /// Extract and report without writing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl ReextractCmd {
+    async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        match pipeline
+            .reextract_sittings(self.start_date, self.end_date)
+            .await
+        {
+            Ok(stats) => log::info!("Reextract: {stats}"),
+            Err(error) => {
+                log::error!("Reextract failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -76,7 +172,7 @@ enum HouseArg {
 }
 
 impl ParliamentSourcesCmd {
-    async fn run(&self, scraper: &HansardScraper, store: &PostgresStore) {
+    async fn run(&self, store: &PostgresStore) {
         use msingi::House;
         use msingi_ingest::parliament_sources::{PARLIAMENT_SOURCE_KEY, attach_parliament_pdfs};
         use msingi_ingest::store::{IngestionRunCompletion, IngestionRunStatus};
@@ -86,6 +182,11 @@ impl ParliamentSourcesCmd {
             Some(HouseArg::Senate) => vec![House::Senate],
             None => vec![House::NationalAssembly, House::Senate],
         };
+        let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
+            log::error!("parliament-sources: could not build the scraper: {e}");
+            process::exit(1);
+        });
+        let scraper = &scraper;
         let run_id = store
             .start_ingestion_run(
                 PARLIAMENT_SOURCE_KEY,
@@ -203,9 +304,13 @@ struct IngestCmd {
 }
 
 impl IngestCmd {
+    /// Runs each step even when an earlier one fails, so one sitting that
+    /// times out does not leave the members unimported. Exits non-zero at
+    /// the end if any step failed.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
+        let mut failed = false;
         if !self.skip_sittings {
-            let stats = match (self.start_date, self.end_date) {
+            let result = match (self.start_date, self.end_date) {
                 (None, None) => {
                     log::info!(
                         "Ingesting all current sittings (concurrency={})",
@@ -228,36 +333,40 @@ impl IngestCmd {
                         .ingest_sittings_in_range(start, end, &self.parliament, self.concurrency)
                         .await
                 }
+            };
+            match result {
+                Ok(stats) => log::info!("Sittings: {stats}"),
+                Err(e) => {
+                    log::error!("Pipeline error: {e}");
+                    failed = true;
+                }
             }
-            .unwrap_or_else(|e| {
-                log::error!("Pipeline error: {e}");
-                process::exit(1);
-            });
-            log::info!("Sittings: {stats}");
         } else {
             log::info!("Sittings ingest skipped");
         }
 
         if !self.skip_members {
-            let linked = pipeline
-                .ingest_members(&self.parliament)
-                .await
-                .unwrap_or_else(|e| {
+            match pipeline.ingest_members(&self.parliament).await {
+                Ok(linked) => log::info!("Members: {linked} speaker-member links created"),
+                Err(e) => {
                     log::error!("Member import error: {e}");
-                    process::exit(1);
-                });
-            log::info!("Members: {linked} speaker-member links created");
+                    failed = true;
+                }
+            }
         }
 
         if self.import_profiles {
-            let updated = pipeline
-                .ingest_member_profiles(self.concurrency)
-                .await
-                .unwrap_or_else(|e| {
+            match pipeline.ingest_member_profiles(self.concurrency).await {
+                Ok(updated) => log::info!("Member profiles: {updated} updated"),
+                Err(e) => {
                     log::error!("Member profile import error: {e}");
-                    process::exit(1);
-                });
-            log::info!("Member profiles: {updated} updated");
+                    failed = true;
+                }
+            }
+        }
+
+        if failed {
+            process::exit(1);
         }
     }
 }
@@ -330,7 +439,7 @@ struct EnrichCmd {
     news_limit: u32,
 
     /// Read and plan, but write nothing. Supported by standings, bill-stages,
-    /// bill-documents, bill-names, kenya-law-bills, news-feeds and news.
+    /// bill-documents, bill-names, kenya-law-bills, committees, news-feeds and news.
     #[arg(long)]
     dry_run: bool,
 }
@@ -431,6 +540,7 @@ impl EnrichCmd {
             EnrichTarget::BillNames => self.run_bill_names(pipeline).await,
             EnrichTarget::SpeakerLinks => self.run_speaker_links(store).await,
             EnrichTarget::KenyaLawBills => self.run_kenya_law_bills(pipeline).await,
+            EnrichTarget::Committees => self.run_committees(store, pipeline.is_dry_run()).await,
             EnrichTarget::NewsFeeds => {
                 if !self.collect_news_feeds(store, metrics).await {
                     process::exit(1);
@@ -1212,6 +1322,50 @@ impl EnrichCmd {
         }
     }
 
+    /// Read both Houses' committees, their members and reports from
+    /// parliament.go.ke, for the sitting Parliament only. Needs no LLM.
+    async fn run_committees(&self, store: &PostgresStore, dry_run: bool) {
+        use msingi::parliament::ParliamentScraper;
+        use msingi_ingest::committees::sync_committees;
+        let scraper = match ParliamentScraper::new() {
+            Ok(scraper) => scraper,
+            Err(error) => {
+                log::error!("committees: could not build the scraper: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        };
+        match sync_committees(&scraper, store, dry_run).await {
+            Ok(report) => {
+                log::info!(
+                    "committees: {} committees, {} members ({} linked), {} reports, {} deactivated, {} failed",
+                    report.committees,
+                    report.members,
+                    report.members_linked,
+                    report.reports,
+                    report.deactivated_committees,
+                    report.failed.len(),
+                );
+                for name in &report.unlinked {
+                    log::warn!("committees: no member matched {name}");
+                }
+                for failure in &report.failed {
+                    log::warn!("committees: failed {failure}");
+                }
+                if !report.failed.is_empty() {
+                    self.target_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                log::error!("committees failed: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Record the document each bill's tracker page links. Needs no LLM.
     async fn run_bill_documents(&self, pipeline: &IngestPipeline<PostgresStore>) {
         match pipeline.ingest_bill_documents(self.concurrency).await {
@@ -1500,6 +1654,7 @@ enum EnrichTarget {
     News,
     SpeakerLinks,
     KenyaLawBills,
+    Committees,
 }
 
 impl Display for EnrichTarget {
@@ -1520,6 +1675,7 @@ impl Display for EnrichTarget {
             Self::News => write!(f, "news"),
             Self::SpeakerLinks => write!(f, "speaker-links"),
             Self::KenyaLawBills => write!(f, "kenya-law-bills"),
+            Self::Committees => write!(f, "committees"),
         }
     }
 }
@@ -1570,7 +1726,7 @@ async fn main() {
         process::exit(1);
     });
 
-    let scraper = HansardScraper::new().unwrap_or_else(|e| {
+    let scraper = MzalendoHansardScraper::new().unwrap_or_else(|e| {
         log::error!("Failed to create scraper: {e}");
         process::exit(1);
     });
@@ -1614,6 +1770,18 @@ async fn main() {
             };
             cmd.run(&pipeline).await;
         }
-        Command::ParliamentSources(cmd) => cmd.run(&scraper, &store).await,
+        Command::ParliamentSources(cmd) => cmd.run(&store).await,
+        Command::ParliamentTranscripts(cmd) => {
+            let pipeline = IngestPipeline::new(scraper, store)
+                .with_dry_run(cmd.dry_run)
+                .with_metrics(NoopSink);
+            cmd.run(&pipeline).await;
+        }
+        Command::Reextract(cmd) => {
+            let pipeline = IngestPipeline::new(scraper, store)
+                .with_dry_run(cmd.dry_run)
+                .with_metrics(NoopSink);
+            cmd.run(&pipeline).await;
+        }
     }
 }

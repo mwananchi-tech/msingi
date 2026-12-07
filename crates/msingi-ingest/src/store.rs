@@ -11,6 +11,15 @@ use crate::extract::{ExtractedBillMention, ExtractedTopic};
 use crate::news::{MatchTerms, NewsArticle, NewsSubject};
 use crate::youtube::{SectionAnchor, TranscriptSegment};
 
+/// A held sitting with Parliament's PDF attached.
+#[derive(Debug, Clone)]
+pub struct ParliamentTranscriptTarget {
+    pub sitting_id: Uuid,
+    pub pdf_url: String,
+    /// The transcript held now, as stored.
+    pub held: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestionRunStatus {
     Succeeded,
@@ -83,13 +92,18 @@ impl SittingSourceIdentity {
     }
 
     pub fn from_observation(source: DataSource, source_url: &str) -> Self {
+        // A transcript read from Parliament's own PDF is the PDF's identity,
+        // the one `parliament-sources` attached to the sitting.
+        if source == DataSource::Parliament {
+            return Self::parliament_pdf(source_url);
+        }
         let source_key = match source {
-            DataSource::Current => "mzalendo-current",
-            DataSource::Archive => "mzalendo-archive",
+            DataSource::MzalendoCurrent | DataSource::Parliament => "mzalendo-current",
+            DataSource::MzalendoArchive => "mzalendo-archive",
         };
         let base_url = match source {
-            DataSource::Current => "https://mzalendo.com",
-            DataSource::Archive => "https://info.mzalendo.com",
+            DataSource::MzalendoCurrent | DataSource::Parliament => "https://mzalendo.com",
+            DataSource::MzalendoArchive => "https://info.mzalendo.com",
         };
         let absolute_url =
             if source_url.starts_with("http://") || source_url.starts_with("https://") {
@@ -99,8 +113,10 @@ impl SittingSourceIdentity {
             };
         let normalized_url = normalize_source_url(&absolute_url);
         let external_key = match source {
-            DataSource::Current => current_external_key(&normalized_url),
-            DataSource::Archive => None,
+            DataSource::MzalendoCurrent | DataSource::Parliament => {
+                current_external_key(&normalized_url)
+            }
+            DataSource::MzalendoArchive => None,
         };
 
         Self {
@@ -226,8 +242,11 @@ impl MemberSourceIdentity {
 
     pub fn from_observation(source: DataSource, source_url: &str) -> Self {
         let (source_key, base_url) = match source {
-            DataSource::Current => ("mzalendo-current", "https://mzalendo.com"),
-            DataSource::Archive => ("mzalendo-archive", "https://info.mzalendo.com"),
+            // Members come from mzalendo only.
+            DataSource::MzalendoCurrent | DataSource::Parliament => {
+                ("mzalendo-current", "https://mzalendo.com")
+            }
+            DataSource::MzalendoArchive => ("mzalendo-archive", "https://info.mzalendo.com"),
         };
         let source_url = source_url.trim();
         let absolute_url =
@@ -502,6 +521,35 @@ pub trait DataStore: Send + Sync {
         topics: &[ExtractedTopic],
     ) -> Result<SittingReconciliation>;
     async fn list_ingested_sitting_sources(&self) -> Result<Vec<SittingSourceIdentity>>;
+
+    /// The other sources' identities of sittings whose transcript now comes
+    /// from Parliament's own PDF. A refresh from those sources skips them,
+    /// so the better transcript is not overwritten.
+    async fn list_parliament_transcript_sources(&self) -> Result<Vec<SittingSourceIdentity>>;
+
+    /// Every (House, date) we hold a sitting for, in any parliament.
+    async fn held_sitting_days(&self) -> Result<Vec<(String, NaiveDate)>>;
+
+    /// The external keys (file paths) of every Parliament PDF attached to a
+    /// sitting.
+    async fn attached_parliament_pdf_keys(&self) -> Result<Vec<String>>;
+
+    /// Every sitting of a parliament with a Parliament PDF attached: the
+    /// sitting, the PDF, and the transcript held now.
+    async fn parliament_transcript_targets(
+        &self,
+        parliament: &str,
+    ) -> Result<Vec<ParliamentTranscriptTarget>>;
+
+    /// Record that a sitting's transcript comes from Parliament's PDF when
+    /// the PDF reads the same as the transcript held. Only the source
+    /// fields of the stored transcript change, so a summary that was fresh
+    /// stays fresh.
+    async fn record_parliament_transcript(
+        &self,
+        sitting_id: Uuid,
+        sitting: &HansardSitting,
+    ) -> Result<()>;
     async fn store_sitting_embedding(&self, sitting_id: Uuid, embedding: Vec<f32>) -> Result<()>;
 
     async fn upsert_member(&self, member: &MemberRecord) -> Result<Uuid>;
@@ -523,6 +571,14 @@ pub trait DataStore: Send + Sync {
     /// matching happens in Rust over this list, so both sides of the
     /// comparison share one normalizer.
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>>;
+
+    /// Stored sittings in a date range, as (parliament, transcript JSON),
+    /// oldest first, for rebuilding what is extracted from them.
+    async fn stored_sittings(
+        &self,
+        start: Option<chrono::NaiveDate>,
+        end: Option<chrono::NaiveDate>,
+    ) -> Result<Vec<(String, serde_json::Value)>>;
 
     /// Record a bill's tracker stage and journey. Fresh tracker data is
     /// truth, so these columns are replaced rather than coalesced.
@@ -750,11 +806,11 @@ mod tests {
     #[test]
     fn current_old_slug_and_document_url_share_external_key() {
         let old = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "https://mzalendo.com/democracy-tools/hansard/thursday-12th-february-2026-afternoon-sitting-2438/",
         );
         let redesigned = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/democracy-tools/hansard/document/2438/",
         );
 
@@ -766,7 +822,7 @@ mod tests {
     #[test]
     fn source_url_normalization_qualifies_paths_and_removes_non_identity_parts() {
         let identity = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/democracy-tools/hansard/document/3096/?download=1#transcript",
         );
 
@@ -784,7 +840,7 @@ mod tests {
     #[test]
     fn archive_timestamp_is_not_an_external_key() {
         let identity = SittingSourceIdentity::from_observation(
-            DataSource::Archive,
+            DataSource::MzalendoArchive,
             "https://info.mzalendo.com/hansard/sitting/national_assembly/2025-07-01-14-30-00/",
         );
 
@@ -799,7 +855,7 @@ mod tests {
     #[test]
     fn unrelated_current_numeric_suffix_is_not_an_external_key() {
         let identity = SittingSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "https://mzalendo.com/person/member-2438/",
         );
 
@@ -813,7 +869,8 @@ mod tests {
             "/democracy-tools/hansard/document/",
             "/democracy-tools/hansard/not-a-sitting/",
         ] {
-            let identity = SittingSourceIdentity::from_observation(DataSource::Current, url);
+            let identity =
+                SittingSourceIdentity::from_observation(DataSource::MzalendoCurrent, url);
             assert_eq!(identity.external_key, None, "unexpected key for {url}");
         }
     }
@@ -821,11 +878,11 @@ mod tests {
     #[test]
     fn current_member_relative_and_absolute_urls_share_identity() {
         let relative = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/mps-performance/national-assembly/13th-parliament/example-member/",
         );
         let absolute = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "http://www.mzalendo.com/mps-performance/national-assembly/13th-parliament/example-member?tab=activity#top",
         );
 
@@ -837,10 +894,12 @@ mod tests {
 
     #[test]
     fn current_member_profile_routes_share_external_key() {
-        let legacy =
-            MemberSourceIdentity::from_observation(DataSource::Current, "/person/example-member/");
+        let legacy = MemberSourceIdentity::from_observation(
+            DataSource::MzalendoCurrent,
+            "/person/example-member/",
+        );
         let current = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/mps-performance/national-assembly/13th-parliament/example-member/",
         );
 
@@ -850,10 +909,12 @@ mod tests {
 
     #[test]
     fn archive_member_relative_and_absolute_urls_share_identity() {
-        let relative =
-            MemberSourceIdentity::from_observation(DataSource::Archive, "/person/example-member/");
+        let relative = MemberSourceIdentity::from_observation(
+            DataSource::MzalendoArchive,
+            "/person/example-member/",
+        );
         let absolute = MemberSourceIdentity::from_observation(
-            DataSource::Archive,
+            DataSource::MzalendoArchive,
             "https://info.mzalendo.com/person/example-member/?ref=list",
         );
 
@@ -870,7 +931,7 @@ mod tests {
     #[test]
     fn unrelated_member_url_has_no_external_key() {
         let identity = MemberSourceIdentity::from_observation(
-            DataSource::Current,
+            DataSource::MzalendoCurrent,
             "/organizations/example-member/",
         );
 

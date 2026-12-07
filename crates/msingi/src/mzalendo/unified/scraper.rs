@@ -2,19 +2,16 @@ use chrono::NaiveDate;
 use futures::future;
 
 use crate::{
-    mzalendo::{
-        archive::scraper::WebScraper as ArchiveScraper,
-        current::scraper::WebScraper as CurrentScraper,
-    },
-    parliament::{scraper::WebScraper as ParliamentScraper, types::ParliamentHansardCrawl},
+    mzalendo::{archive::scraper::ArchiveScraper, current::scraper::CurrentScraper},
     slug,
     types::House,
 };
 
 use super::types::{
-    Bill, BillTrackerEntry, BillTrackerPage, DataSource, HansardListing, HansardPdfCover,
-    HansardSitting, Member, MemberProfile, ParliamentaryActivity, SittingListOptions,
+    Bill, BillTrackerEntry, BillTrackerPage, MemberProfile, ParliamentaryActivity,
+    SittingListOptions,
 };
+use crate::types::{DataSource, HansardListing, HansardSitting, Member};
 
 fn current_cutoff() -> NaiveDate {
     NaiveDate::from_ymd_opt(2013, 3, 28).expect("valid date")
@@ -64,28 +61,24 @@ impl SittingListOptions {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ScraperError {
+pub enum MzalendoScraperError {
     #[error(transparent)]
     Archive(#[from] crate::mzalendo::archive::scraper::ScraperError),
     #[error(transparent)]
     Current(#[from] crate::mzalendo::current::scraper::ScraperError),
-    #[error(transparent)]
-    Parliament(#[from] crate::parliament::scraper::ScraperError),
 }
 
 #[derive(Debug, Clone)]
-pub struct HansardScraper {
+pub struct MzalendoHansardScraper {
     archive: ArchiveScraper,
     current: CurrentScraper,
-    parliament: ParliamentScraper,
 }
 
-impl HansardScraper {
-    pub fn new() -> Result<Self, ScraperError> {
+impl MzalendoHansardScraper {
+    pub fn new() -> Result<Self, MzalendoScraperError> {
         Ok(Self {
             archive: ArchiveScraper::new()?,
             current: CurrentScraper::new()?,
-            parliament: ParliamentScraper::new()?,
         })
     }
 
@@ -104,7 +97,7 @@ impl HansardScraper {
     pub async fn list_sittings(
         &self,
         opts: SittingListOptions,
-    ) -> Result<Vec<HansardListing>, ScraperError> {
+    ) -> Result<Vec<HansardListing>, MzalendoScraperError> {
         match ListingRoute::from_dates(opts.start_date, opts.end_date) {
             ListingRoute::Archive => {
                 let mut listings = self
@@ -168,48 +161,23 @@ impl HansardScraper {
         }
     }
 
-    /// List the Hansard PDFs one House publishes on parliament.go.ke for one
-    /// parliament (`11th-parliament`, `12th-parliament` or
-    /// `13th-parliament`), newest first. Sends at most one request a second.
-    pub async fn list_parliament_hansards(
-        &self,
-        house: House,
-        parliament: &str,
-    ) -> Result<ParliamentHansardCrawl, ScraperError> {
-        Ok(self
-            .parliament
-            .fetch_hansard_listings(house, parliament)
-            .await?)
-    }
-
-    /// List every report in a House's Hansard repository on Parliament's
-    /// DSpace sites, oldest first: the National Assembly's since 1995, the
-    /// Senate's since 2013. Each comes with its parliament, from the
-    /// repository's collection or the sitting date.
-    pub async fn list_repository_hansards(
-        &self,
-        house: House,
-    ) -> Result<ParliamentHansardCrawl, ScraperError> {
-        Ok(self.parliament.fetch_repository_hansards(house).await?)
-    }
-
-    /// Read the house, date and start time printed on a Hansard PDF's first
-    /// page. The PDF must be on Parliament's or mzalendo's hosts.
-    pub async fn read_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
-        Ok(self.current.fetch_pdf_cover(pdf_url).await?)
-    }
-
     /// Fetch the full transcript of a sitting by URL or slug.
     /// The data source is detected automatically from the URL shape.
-    pub async fn get_sitting(&self, url_or_slug: &str) -> Result<HansardSitting, ScraperError> {
+    pub async fn get_sitting(
+        &self,
+        url_or_slug: &str,
+    ) -> Result<HansardSitting, MzalendoScraperError> {
         let source = slug::sitting_source(url_or_slug);
         let url = slug::sitting_url(source, url_or_slug);
         match source {
-            DataSource::Archive => {
+            DataSource::MzalendoArchive => {
                 let sitting = self.archive.fetch_hansard_sitting(&url, false).await?;
                 Ok(HansardSitting::from_archive(sitting, url))
             }
-            DataSource::Current => {
+            // `sitting_source` never answers Parliament: its PDFs are read by
+            // `ParliamentScraper`. A Parliament URL given here goes to the
+            // current site's reader, which accepts Parliament's PDF hosts.
+            DataSource::MzalendoCurrent | DataSource::Parliament => {
                 let sitting = self.current.fetch_hansard_sitting(&url).await?;
                 Ok(HansardSitting::from_current(sitting, url))
             }
@@ -221,7 +189,7 @@ impl HansardScraper {
         house: House,
         parliament: &str,
         page: u32,
-    ) -> Result<Vec<Member>, ScraperError> {
+    ) -> Result<Vec<Member>, MzalendoScraperError> {
         Ok(self.current.fetch_members(house, parliament, page).await?)
     }
 
@@ -229,14 +197,14 @@ impl HansardScraper {
         &self,
         house: House,
         parliament: &str,
-    ) -> Result<Vec<Member>, ScraperError> {
+    ) -> Result<Vec<Member>, MzalendoScraperError> {
         Ok(self.current.fetch_all_members(house, parliament).await?)
     }
 
     pub async fn list_all_members_all_houses(
         &self,
         parliament: &str,
-    ) -> Result<Vec<Member>, ScraperError> {
+    ) -> Result<Vec<Member>, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_all_members_all_houses(parliament)
@@ -248,7 +216,7 @@ impl HansardScraper {
         url_or_slug: &str,
         all_activity: bool,
         all_bills: bool,
-    ) -> Result<MemberProfile, ScraperError> {
+    ) -> Result<MemberProfile, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_member_profile(
@@ -263,7 +231,7 @@ impl HansardScraper {
         &self,
         url_or_slug: &str,
         page: u32,
-    ) -> Result<Vec<ParliamentaryActivity>, ScraperError> {
+    ) -> Result<Vec<ParliamentaryActivity>, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_member_activity(&slug::member_profile_target(url_or_slug), page)
@@ -274,7 +242,7 @@ impl HansardScraper {
         &self,
         url_or_slug: &str,
         page: u32,
-    ) -> Result<Vec<Bill>, ScraperError> {
+    ) -> Result<Vec<Bill>, MzalendoScraperError> {
         Ok(self
             .current
             .fetch_member_bills(&slug::member_profile_target(url_or_slug), page)
@@ -282,7 +250,10 @@ impl HansardScraper {
     }
 
     /// One page of the mzalendo bill tracker listing.
-    pub async fn list_tracker_bills(&self, page: u32) -> Result<BillTrackerPage, ScraperError> {
+    pub async fn list_tracker_bills(
+        &self,
+        page: u32,
+    ) -> Result<BillTrackerPage, MzalendoScraperError> {
         Ok(self.current.fetch_bill_tracker_page(page).await?)
     }
 
@@ -290,7 +261,7 @@ impl HansardScraper {
     pub async fn get_tracker_bill(
         &self,
         url_or_slug: &str,
-    ) -> Result<BillTrackerEntry, ScraperError> {
+    ) -> Result<BillTrackerEntry, MzalendoScraperError> {
         Ok(self.current.fetch_bill_tracker_entry(url_or_slug).await?)
     }
 
@@ -300,7 +271,7 @@ impl HansardScraper {
         start_date: Option<NaiveDate>,
         end_date: Option<NaiveDate>,
         house: Option<House>,
-    ) -> Result<Vec<HansardListing>, ScraperError> {
+    ) -> Result<Vec<HansardListing>, MzalendoScraperError> {
         let mut listings: Vec<HansardListing> = self
             .archive
             .fetch_hansard_list()

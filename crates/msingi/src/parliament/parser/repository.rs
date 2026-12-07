@@ -16,16 +16,16 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::listing::{session_type, sitting_date};
-use super::types::{
+use crate::dates::{parliament_for_date, weekday_matches};
+use crate::parliament::types::{
     ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
 };
-use crate::dates::{parliament_for_date, weekday_matches};
 use crate::types::House;
 
 /// Reports per search request. The repositories take about 11 seconds for
 /// a page of 50 with its PDFs embedded, over 35 for a page of 100, and now
 /// and then far longer; a page that keeps failing is fetched in halves.
-pub(super) const PAGE_SIZE: u32 = 40;
+pub(in crate::parliament) const PAGE_SIZE: u32 = 40;
 
 static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b")
@@ -37,13 +37,14 @@ static PARLIAMENT_COLLECTION: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The smallest page a failing page is split into.
-pub(super) const MIN_PAGE_SIZE: u32 = 5;
+pub(in crate::parliament) const MIN_PAGE_SIZE: u32 = 5;
 
 /// How long one search request may take.
-pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+pub(in crate::parliament) const REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(90);
 
 /// The repository site for a House.
-pub(super) fn repository_host(house: House) -> &'static str {
+pub(in crate::parliament) fn repository_host(house: House) -> &'static str {
     match house {
         House::NationalAssembly => "https://hansardna.parliament.go.ke",
         House::Senate => "https://hansardsn.parliament.go.ke",
@@ -52,7 +53,7 @@ pub(super) fn repository_host(house: House) -> &'static str {
 
 /// The search URL for the `size` reports starting at report `start`, oldest
 /// first. `start` must be a multiple of `size`.
-pub(super) fn search_url(house: House, start: u32, size: u32) -> String {
+pub(in crate::parliament) fn search_url(house: House, start: u32, size: u32) -> String {
     format!(
         "{}/server/api/discover/search/objects?dsoType=ITEM&sort=dc.date.issued,ASC&size={size}&page={}&embed=bundles/bitstreams&embed=owningCollection",
         repository_host(house),
@@ -62,7 +63,7 @@ pub(super) fn search_url(house: House, start: u32, size: u32) -> String {
 
 /// One page of search results.
 #[derive(Debug, Default)]
-pub(super) struct RepositoryPage {
+pub(in crate::parliament) struct RepositoryPage {
     pub listings: Vec<ParliamentHansardListing>,
     pub skipped: Vec<SkippedHansardRow>,
     /// The number of reports the search holds, from the page's own count.
@@ -70,7 +71,10 @@ pub(super) struct RepositoryPage {
 }
 
 /// Parse a page of a repository search.
-pub(super) fn parse_search_page(house: House, json: &str) -> Result<RepositoryPage, String> {
+pub(in crate::parliament) fn parse_search_page(
+    house: House,
+    json: &str,
+) -> Result<RepositoryPage, String> {
     let root: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let result = &root["_embedded"]["searchResult"];
     let total_reports = result["page"]["totalElements"]
@@ -209,7 +213,7 @@ fn first_value<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
 }
 
 /// Gather pages into one crawl, in order.
-pub(super) fn merge_pages(
+pub(in crate::parliament) fn merge_pages(
     pages: impl IntoIterator<Item = RepositoryPage>,
 ) -> ParliamentHansardCrawl {
     let mut crawl = ParliamentHansardCrawl::default();

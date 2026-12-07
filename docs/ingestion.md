@@ -15,7 +15,7 @@ Every pipeline invocation, including `--dry-run`:
 
 1. Connects to PostgreSQL (`--database-url` or `DATABASE_URL`).
 2. Applies **all** migrations via `store.migrate()`. Migrations are a single concatenated script (`MIGRATIONS` in `postgres.rs`) executed with `sqlx::raw_sql` on every startup, so each file must be idempotent (`IF NOT EXISTS`, `ON CONFLICT`).
-3. Builds a `HansardScraper` (one client for the archive site, one for the current site).
+3. Builds a `MzalendoHansardScraper` (one client for the archive site, one for the current site).
 
 ## Source routing and identity
 
@@ -25,12 +25,12 @@ Mzalendo's two site generations, and Parliament's own site:
 |---|---|---|
 | `mzalendo-archive` | `info.mzalendo.com` | Sittings before **2013-03-28** (HTML parsing) |
 | `mzalendo-current` | `mzalendo.com` | Sittings on/after the cutoff (HTML listing + official PDF transcript) |
-| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Transcripts still come from mzalendo until #132. |
+| `parliament-go-ke` | `www.parliament.go.ke` | Hansard PDFs and video links from Parliament's listings, attached to the sittings they record by `parliament-sources` (#131). Committees, their members and reports, by the `committees` enrichment target (#152). Transcripts still come from mzalendo until #132. |
 | `kenya-law` | `kenyalaw.org` | Every bill both Houses have printed since 2013, linked to our bills and added where we hold none, by the `kenya-law-bills` enrichment target (#151). See [docs/enrichment.md](enrichment.md#the-kenya-law-bills-target-no-llm). |
 
 Parliament's listings are paged Drupal tables, one per House, filtered by `field_parliament_value` (`2013` for the 11th Parliament, `2017` to `2021` for the 12th, `2022` for the 13th). The scraper reads only the main table, since every page repeats a sidebar of the latest documents, and sends at most one request a second. Each PDF's sitting date and session come from its hand-typed file name, so they are a hint until the PDF's cover page confirms them. Rows that are not Hansards, have no readable date, or re-upload a file already listed come back in `skipped`.
 
-Parliament also keeps every Hansard in two DSpace 7 repositories, `hansardna.parliament.go.ke` (National Assembly, 1995 onward, 7th to 13th Parliament) and `hansardsn.parliament.go.ke` (Senate, 2013 onward). `HansardScraper::list_repository_hansards` pages through a House's repository oldest first, forty reports a request (halved down to five when the server is slow) with each report's PDF and collection embedded, a second apart (#135). The sitting date is the record's `dc.date.issued` unless it contradicts the weekday in the title, in which case the title's date is used. The session comes from the title, and the parliament from the record's collection ("7th Parliament"), or from the sitting date for the special collections such as state openings. Reports come back as the same `ParliamentHansardListing` the listing scraper returns, so they can be matched the same way. Nothing reads them into sittings yet.
+Parliament also keeps every Hansard in two DSpace 7 repositories, `hansardna.parliament.go.ke` (National Assembly, 1995 onward, 7th to 13th Parliament) and `hansardsn.parliament.go.ke` (Senate, 2013 onward). `ParliamentScraper::fetch_repository_hansards` pages through a House's repository oldest first, forty reports a request (halved down to five when the server is slow) with each report's PDF and collection embedded, a second apart (#135). The sitting date is the record's `dc.date.issued` unless it contradicts the weekday in the title, in which case the title's date is used. The session comes from the title, and the parliament from the record's collection ("7th Parliament"), or from the sitting date for the special collections such as state openings. Reports come back as the same `ParliamentHansardListing` the listing scraper returns, so they can be matched the same way. Nothing reads them into sittings yet.
 
 ### Attaching Parliament's PDFs (`parliament-sources`)
 
@@ -48,6 +48,25 @@ Held sessions come from the latest source snapshot (`raw_json->>'session_type'`,
 Each attached sitting that has no video also gets the one its listing row links, stored as `https://www.youtube.com/watch?v=ID`. The video's title, read from YouTube's oEmbed endpoint, must name the same House and date first: the listing links the wrong day's video now and then (its row for 24 July 2025 links an April 2026 stream). A sitting that already has a different video keeps it, since its transcript and timestamps belong to that video, and the difference is reported. This replaces the channel scrape for most sittings (#134).
 
 Anything else is reported, not guessed: unmatched PDFs (with held sittings within three days that Parliament does not date, in case the two sources date a sitting differently), ambiguous days (two held sittings with the same session, such as mzalendo's duplicate documents), session conflicts, unreadable covers, and held days Parliament does not list. The run is audited in `ingestion_runs` under `parliament-go-ke` and is `partial` while any PDF is left unattached, with the details in `error_metadata`.
+
+### Transcripts from Parliament's PDFs (`parliament-transcripts`)
+
+`msingi-pipeline parliament-transcripts --parliament 13th-parliament [--dry-run]` makes Parliament's own PDF the transcript of every held sitting `parliament-sources` attached it to (#132). mzalendo's transcripts come from the same PDFs re-hosted, so most read the same; Parliament's copy is the authority when they differ (mzalendo sometimes serves a different sitting's PDF, and Parliament re-uploads corrected editions).
+
+For each attached sitting:
+
+1. The PDF is read and must record the sitting's House and date, or the sitting is left alone and the run fails closed.
+2. What only mzalendo's page has is carried over: the session label, the page summary, and the speakers' profile links (by printed name).
+3. If the transcript then reads the same as the one held, only the source is recorded (`raw_json.source`, `url`, `pdf_url`, `sittings.source`). A sitting summary that matched the old transcript is kept fresh, since the words did not change.
+4. If it differs, the sitting is reconciled like any ingest: derived rows are replaced, and changed summaries go stale. The run logs each such sitting with its speech and word counts.
+
+A sitting already read from Parliament is skipped, and `ingest --refresh-existing` from mzalendo skips it too, so a refresh never takes a transcript back. The run is recorded under `parliament-go-ke` with `operation = "parliament_transcripts"`.
+
+On the September to October 2026 test database: 35 attached sittings, 34 read the same, and NA 22 October differed. Parliament's corrected edition fixes spellings ("Funyula"), joins split headings, and, with the heading fix below, yields 5 bill mentions where mzalendo's copy gave 1.
+
+### Re-extracting stored sittings (`reextract`)
+
+`msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.
 
 `sitting_source_keys()` in `pipeline.rs` decides which source keys a sitting ingest claims: archive only if the range ends before the cutoff, current only if it starts on/after the cutoff or no dates are given, both if the range spans it. The scraper itself (`mzalendo/unified/scraper.rs`) routes listings the same way and merges both sources in parallel for spanning ranges.
 

@@ -14,7 +14,7 @@ fn sitting(document: u64, session_type: &str) -> HansardSitting {
         url: format!("https://mzalendo.com/democracy-tools/hansard/document/{document}/"),
         session_type: session_type.to_owned(),
         sections: Vec::new(),
-        source: DataSource::Current,
+        source: DataSource::MzalendoCurrent,
         day_of_week: Some("Wednesday".to_owned()),
         start_time: None,
         end_time: None,

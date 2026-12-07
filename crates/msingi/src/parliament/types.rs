@@ -56,3 +56,79 @@ pub struct ParliamentHansardCrawl {
     pub listings: Vec<ParliamentHansardListing>,
     pub skipped: Vec<SkippedHansardRow>,
 }
+
+/// A committee on a House's committee menu on parliament.go.ke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ParliamentCommittee {
+    pub house: House,
+    /// The Parliament the committee sits in, such as `13th-parliament`.
+    /// Parliament's site shows only the sitting Parliament's committees.
+    pub parliament: String,
+    /// The name the menu gives, such as "Health" or "Public Accounts
+    /// Committee".
+    pub name: String,
+    /// The menu group it sits under, such as "Departmental Committees" or
+    /// "Standing Committees".
+    pub category: Option<String>,
+    /// The committee's page.
+    pub url: String,
+    /// The page's Drupal node, such as `node/10155`. It stays the same when
+    /// the page's path changes, so it identifies the committee.
+    pub node: Option<String>,
+}
+
+/// A member's place on a committee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitteeRole {
+    Chairperson,
+    ViceChairperson,
+    Member,
+}
+
+impl CommitteeRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chairperson => "chairperson",
+            Self::ViceChairperson => "vice_chairperson",
+            Self::Member => "member",
+        }
+    }
+}
+
+/// A member as a committee page lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CommitteeMember {
+    /// The name as printed: "HON. NYIKAL WAMBURA JAMES", "Hon. Owino,
+    /// Martin Peters", "Sen. Olekina Ledama".
+    pub name: String,
+    pub role: CommitteeRole,
+    /// The member's page on parliament.go.ke, when the name links one.
+    pub profile_url: Option<String>,
+}
+
+/// A report a committee page links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CommitteeReport {
+    /// The link's text. Parliament cuts long titles at about 128
+    /// characters; `file_name` then has the rest.
+    pub title: String,
+    pub url: String,
+    /// The file's name, decoded and without its extension.
+    pub file_name: Option<String>,
+    /// The month the file was uploaded, from its `/files/YYYY-MM/` folder,
+    /// as the first of that month.
+    pub uploaded: Option<NaiveDate>,
+}
+
+/// One committee's page: who sits on it and what it has reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CommitteeDetail {
+    pub committee: ParliamentCommittee,
+    pub members: Vec<CommitteeMember>,
+    pub reports: Vec<CommitteeReport>,
+}

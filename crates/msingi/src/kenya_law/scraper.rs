@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use super::listing::{has_next_page, parse_bills, parse_years};
+use super::parser::{has_next_page, parse_bills, parse_years};
 use super::types::KenyaLawBill;
 
 /// Pause between listing requests, so a crawl sends at most one a second.
@@ -24,13 +24,13 @@ pub enum ScraperError {
 }
 
 #[derive(Debug, Clone)]
-pub struct WebScraper {
+pub struct KenyaLawScraper {
     client: Client,
     base_url: String,
     interval: Duration,
 }
 
-impl WebScraper {
+impl KenyaLawScraper {
     /// A scraper for Kenya Law's bill listing.
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()

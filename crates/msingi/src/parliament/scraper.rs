@@ -3,14 +3,20 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use super::listing::{FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows};
-use super::repository::{
+use super::parser::committees::{menu_path, parse_committee_menu, parse_committee_page};
+use super::parser::listing::{
+    FileName, ListingRow, has_next_page, parse_file_name, parse_listing_rows,
+};
+use super::parser::repository::{
     MIN_PAGE_SIZE, PAGE_SIZE, REQUEST_TIMEOUT, RepositoryPage, merge_pages, parse_search_page,
     search_url,
 };
 use super::types::{
-    ParliamentHansardCrawl, ParliamentHansardListing, SkippedHansardReason, SkippedHansardRow,
+    CommitteeDetail, ParliamentCommittee, ParliamentHansardCrawl, ParliamentHansardListing,
+    SkippedHansardReason, SkippedHansardRow,
 };
+use crate::HansardSitting;
+use crate::hansard_pdf::HansardPdfCover;
 use crate::types::House;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,18 +39,29 @@ pub enum ScraperError {
     UnknownParliament(String),
     #[error("Stopped after {0} listing pages without reaching the last one")]
     TooManyPages(u32),
+    #[error(
+        "parliament.go.ke shows only the sitting Parliament's committees ({current}), not the {asked}'s"
+    )]
+    NotCurrentParliament { asked: String, current: String },
+    #[error("Not a Parliament PDF: {0}")]
+    NotParliamentPdf(String),
+    #[error("PDF is larger than {0} bytes")]
+    PdfTooLarge(usize),
+    #[error(transparent)]
+    Pdf(#[from] crate::hansard_pdf::PdfError),
     #[error("Unexpected Hansard repository response: {0}")]
     InvalidResponse(String),
 }
 
 #[derive(Debug, Clone)]
-pub struct WebScraper {
+pub struct ParliamentScraper {
     client: Client,
     base_url: String,
     interval: Duration,
 }
 
-impl WebScraper {
+impl ParliamentScraper {
+    /// A scraper for parliament.go.ke and Parliament's Hansard repositories.
     pub fn new() -> Result<Self, ScraperError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
@@ -108,7 +125,113 @@ impl WebScraper {
     }
 }
 
-impl WebScraper {
+impl ParliamentScraper {
+    /// Download a Hansard PDF from Parliament's own sites, at most 50 MB.
+    async fn get_pdf(&self, pdf_url: &str) -> Result<Vec<u8>, ScraperError> {
+        const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
+        let is_parliament = |url: &reqwest::Url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| {
+                    ["parliament.go.ke", "senate.go.ke"]
+                        .iter()
+                        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+                })
+        };
+        let parsed = reqwest::Url::parse(pdf_url)
+            .map_err(|_| ScraperError::NotParliamentPdf(pdf_url.to_owned()))?;
+        if !is_parliament(&parsed) {
+            return Err(ScraperError::NotParliamentPdf(pdf_url.to_owned()));
+        }
+        let response = self.client.get(parsed).send().await?.error_for_status()?;
+        if !is_parliament(response.url()) {
+            return Err(ScraperError::NotParliamentPdf(response.url().to_string()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_PDF_BYTES as u64)
+        {
+            return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
+        }
+        let bytes = response.bytes().await?;
+        if bytes.len() > MAX_PDF_BYTES {
+            return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Read the house, date and start time printed on a Hansard PDF's first
+    /// page. Only PDFs on Parliament's own sites are read.
+    pub async fn fetch_pdf_cover(&self, pdf_url: &str) -> Result<HansardPdfCover, ScraperError> {
+        log::info!("Fetching Hansard PDF cover: {pdf_url}");
+        let text = crate::hansard_pdf::extract_text(self.get_pdf(pdf_url).await?).await?;
+        Ok(crate::hansard_pdf::parse_cover(&text)?)
+    }
+
+    /// A sitting's full transcript from Parliament's own Hansard PDF. The
+    /// PDF carries no profile links or page summary; those come from the
+    /// sitting's other sources.
+    pub async fn fetch_transcript(&self, pdf_url: &str) -> Result<HansardSitting, ScraperError> {
+        log::info!("Fetching Hansard PDF: {pdf_url}");
+        let text = crate::hansard_pdf::extract_text(self.get_pdf(pdf_url).await?).await?;
+        let sitting = crate::hansard_pdf::parse_sitting(&text, pdf_url)?;
+        Ok(HansardSitting::from_parliament_pdf(
+            sitting,
+            pdf_url.to_owned(),
+        ))
+    }
+
+    async fn get_page(&self, url: &str) -> Result<String, ScraperError> {
+        Ok(self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?)
+    }
+
+    /// Every committee on a House's committee menu, in menu order.
+    ///
+    /// The site shows only the sitting Parliament's committees, so asking for
+    /// any other Parliament is an error rather than a request for pages that
+    /// do not exist.
+    pub async fn fetch_committees(
+        &self,
+        house: House,
+        parliament: &str,
+    ) -> Result<Vec<ParliamentCommittee>, ScraperError> {
+        let current = super::current_parliament();
+        if parliament != current {
+            return Err(ScraperError::NotCurrentParliament {
+                asked: parliament.to_string(),
+                current: current.to_string(),
+            });
+        }
+        let url = format!("{}{}", self.base_url, menu_path(house));
+        log::info!("Fetching Parliament committee menu: {url}");
+        let committees = parse_committee_menu(&self.get_page(&url).await?, house, parliament);
+        if committees.is_empty() {
+            return Err(ScraperError::InvalidResponse(format!(
+                "no committees on {url}"
+            )));
+        }
+        Ok(committees)
+    }
+
+    /// One committee's page: its members and reports. Callers pace these
+    /// requests; the menu has about 45 committees a House.
+    pub async fn fetch_committee(
+        &self,
+        committee: &ParliamentCommittee,
+    ) -> Result<CommitteeDetail, ScraperError> {
+        log::info!("Fetching Parliament committee: {}", committee.url);
+        let html = self.get_page(&committee.url).await?;
+        Ok(parse_committee_page(&html, committee.clone()))
+    }
+}
+
+impl ParliamentScraper {
     /// Every report in a House's Hansard repository, oldest first: since
     /// 1995 for the National Assembly, 2013 for the Senate. Sends one
     /// request at a time, forty reports each, a second apart.
@@ -171,7 +294,7 @@ impl WebScraper {
     }
 }
 
-impl WebScraper {
+impl ParliamentScraper {
     /// A repository search page. The repositories now and then take over a
     /// minute to answer, so a slow or failed request is tried once more
     /// after a pause.

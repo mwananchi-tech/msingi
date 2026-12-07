@@ -117,18 +117,18 @@ mod tests {
 
     #[test]
     fn reads_every_row_of_a_year_page() {
-        let first = parse_bills(&fixture("bills_2023_page_1.html"));
-        let second = parse_bills(&fixture("bills_2023_page_2.html"));
+        let first = parse_bills(&fixture("bills_2023_page_1"));
+        let second = parse_bills(&fixture("bills_2023_page_2"));
         assert_eq!(first.len(), 50);
         assert_eq!(second.len(), 49);
         assert!(first.iter().chain(&second).all(|bill| bill.year == 2023));
-        assert!(has_next_page(&fixture("bills_2023_page_1.html")));
-        assert!(!has_next_page(&fixture("bills_2023_page_2.html")));
+        assert!(has_next_page(&fixture("bills_2023_page_1")));
+        assert!(!has_next_page(&fixture("bills_2023_page_2")));
     }
 
     #[test]
     fn reads_the_years_on_offer() {
-        let years = parse_years(&fixture("bills_2023_page_1.html"));
+        let years = parse_years(&fixture("bills_2023_page_1"));
         assert_eq!(years.first(), Some(&2013));
         assert!(years.contains(&2026));
         assert_eq!(years.len(), 14);

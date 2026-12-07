@@ -279,7 +279,7 @@ mod tests {
             url: "https://mzalendo.com/democracy-tools/hansard/document/test/".to_owned(),
             session_type: "Afternoon Sitting".to_owned(),
             sections,
-            source: msingi::DataSource::Current,
+            source: msingi::DataSource::MzalendoCurrent,
             day_of_week: Some("Thursday".to_owned()),
             start_time: None,
             end_time: None,

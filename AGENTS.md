@@ -11,12 +11,18 @@ Guide for coding agents (and humans) working in this repository. It documents th
 ```
 crates/
   msingi/          Core scraper/parser library
-    src/mzalendo/    Everything read from mzalendo:
+    src/mzalendo/    mzalendo.com, one module per site:
       archive/         Old site: info.mzalendo.com (pre-2013-03-28), HTML parsing
-      current/         Current site: mzalendo.com — listing scraper + in-process PDF extraction
-      unified/         HansardScraper facade: automatic source routing + merged queries
-    src/parliament/  Parliament's own sites: parliament.go.ke listings, DSpace Hansard repositories
-    fixtures/        Saved HTML/PDF pages used by offline parser tests
+      current/         Current site: mzalendo.com — listings, members, bill tracker
+      unified/         MzalendoHansardScraper: mzalendo's facade, routing archive/current + merged queries
+    src/parliament/  Parliament's own sites: Hansard listings, DSpace repositories, committees
+      parser/          listing.rs, repository.rs, committees.rs (one parser per kind of page)
+    src/kenya_law/   kenyalaw.org: the bill listing
+    src/hansard_pdf.rs  Parliament's Hansard PDF format (cover + transcript), read by both
+                        mzalendo (which re-hosts the PDFs) and Parliament
+    src/source.rs    Traits for what each source offers (HansardPdfSource, CommitteeSource,
+                     MemberSource, BillListSource); the impls live in each source's mod.rs
+    fixtures/        Saved source pages (plain text), JSON responses and PDFs for offline parser tests
   msingi-cli/      `msingi` binary: sittings/sitting/members/all-members/profile, JSON/CSV/Parquet
   msingi-mcp/      MCP server (stdio: mcp-local, HTTP/SSE: mcp-web)
   msingi-ingest/   `msingi-pipeline` binary: ingest + enrich, PostgreSQL store
@@ -27,6 +33,16 @@ monitoring/          Prometheus + Grafana provisioning (make metrics-up)
 .spec*.md            Scratch planning docs at the repo root — not canonical documentation.
                     .spec.current.TODOs.md tracks open feature TODOs (voting patterns, committees).
 ```
+
+## Sources
+
+Each source is its own module with its own scraper; never reach one source through another's.
+
+- **One module per source**, laid out the same way: `mod.rs` (what the source is, its base URL, its public re-exports), `scraper.rs` (HTTP only: requests, pacing, retries, the `ScraperError` type), `parser.rs` (turning pages into types, no network; a `parser/` directory with one file per kind of page when there are several), and `types.rs` (what the parser returns).
+- **Public scraper per source**: `msingi::mzalendo::MzalendoHansardScraper`, `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. In docs, name each by its module path like this, not by the crate-root re-exports. `MzalendoHansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
+- **Traits for capabilities** live in `msingi::source`. Each source implements them in its own `mod.rs`, next to its scraper (`impl CommitteeSource for ParliamentScraper` sits in `parliament/mod.rs`), so which traits a source offers reads off its module. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
+- **Fixtures** live under `crates/msingi/fixtures/<source>/` and are what the parser tests read. A fixture is a plain text file named for what it holds, **with no `.html` extension**: a saved committee page is `committees_senate`, not `committees_senate.html`, and the test reads it with `read_to_string`. Never add a `.html` fixture; the `fixtures_are_plain_text` test in `lib.rs` fails if one appears. The only non-text fixtures are the Parliament repository responses (`.json`, decoded as JSON) and the Hansard PDFs (`.pdf`, which the extractor needs as real bytes).
+- **Scope to what exists.** Prod holds 13th-Parliament data. Parliament's committees exist only for the sitting Parliament, so `fetch_committees` refuses any other.
 
 ## Commands
 
@@ -65,7 +81,8 @@ MSINGI_TEST_DATABASE_URL=postgres://msingi:msingi@localhost:5432/msingi \
 
 ## Testing conventions
 
-- `cargo test` must pass **offline**. Parser work is tested against saved pages in `crates/msingi/fixtures/` — when the source site changes format, save a new fixture there and test against it rather than hitting the live site.
+- `cargo test` must pass **offline**. Parser work is tested against saved pages in `crates/msingi/fixtures/` — when the source site changes format, save a new fixture there and test against it rather than hitting the live site. Fixtures are plain text and never `.html` (see the Sources section).
+- The `msingi` crate's `README.md` is also its crate-level doc (`lib.rs` pulls it in with `#![doc = include_str!("../README.md")]`), so its code blocks compile as doctests. Keep them `rust,no_run`: they call live sources, so they must compile but never run in CI.
 - Database integration tests in `crates/msingi-ingest/tests/` are `#[ignore]`d and run only when `MSINGI_TEST_DATABASE_URL` is set **and equals** `postgres://msingi:msingi@localhost:5432/msingi` (a deliberate guard against running against anything but the local Dockerized DB). They take a Postgres advisory lock so they don't stomp each other, and they assert real invariants (reconciliation idempotency, summary preservation, ingestion-run accounting).
 - One extractor smoke test soft-skips unless `/tmp/current_sitting.json` exists.
 - When you touch pipeline accounting, reconciliation, or source identity, the unit tests in `pipeline.rs` and `store.rs` are the spec — keep them passing and extend them in kind.
@@ -74,7 +91,7 @@ MSINGI_TEST_DATABASE_URL=postgres://msingi:msingi@localhost:5432/msingi \
 
 These are the load-bearing decisions. Check them before changing ingest/store code:
 
-1. **Source routing.** Archive (`info.mzalendo.com`) serves sittings before 2013-03-28, current (`mzalendo.com`) on/after; ranges spanning the cutoff query both in parallel and merge. Routing lives in `mzalendo/unified/scraper.rs` (`ListingRoute`) and is duplicated for audit purposes in `pipeline.rs` (`sitting_source_keys`). Keep them consistent.
+1. **Source routing.** Archive (`info.mzalendo.com`) serves sittings before 2013-03-28, current (`mzalendo.com`) on/after; ranges spanning the cutoff query both in parallel and merge. Routing lives in `mzalendo/unified/scraper.rs` (`ListingRoute`) and is duplicated for audit purposes in `pipeline.rs` (`sitting_source_keys`). Keep them consistent. Parliament's PDF is the main transcript source: once `parliament-sources` attaches a PDF to a sitting, `parliament-transcripts` reads the transcript from it, and a mzalendo `--refresh-existing` skips that sitting so it never takes the transcript back. mzalendo's transcript is the fallback for sittings Parliament does not list.
 2. **Canonical + source-alias identity.** `sittings`/`members` are canonical; per-source identity lives in `sitting_sources`/`member_sources`. A new URL for an existing entity must resolve to the existing canonical row — never create a second one. Identity matching prefers an external key (document id / person slug) over normalized URL. Source namespaces stay separate (archive ≠ current).
 3. **Transactional reconciliation, deactivate-don't-delete.** A sitting refresh deactivates all sitting-scoped derived rows first, then writes the new snapshot, all in one transaction. Missing rows keep `active = false` (never deleted). Readers must filter on `active`.
 4. **AI summaries are never destroyed by ingestion.** Changed summary input sets `*_stale_at`; enrichment replaces the text, records the model and input hash, clears the stale flag. Inactive rows keep their summaries for audit.
@@ -97,8 +114,8 @@ Ingestion and enrichment flows are documented in depth in [docs/ingestion.md](do
 - **Conventional commits**: `feat:`, `fix:`, `docs:`, `chore:`, `refactor:` — history is consistently prefixed, and merged PRs append the PR number (`feat: ingest current Hansards from PDFs (#95)`).
 - Work lands through PRs into `main` (squash-merged). Dependabot handles dependency bumps; don't hand-roll them.
 - CI on push/PR to `main` runs `cargo test --no-fail-fast`, `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`. A weekly `cargo audit` opens an issue on critical vulnerabilities.
-- PR checks (`rust-checks.yaml`) must stay hermetic: no network, LLM, or DB to pass. The intentional exceptions are the **scheduled crons**: `enrich.yml` (daily 03:00 UTC, plus manual dispatch — enrichment against the prod database and LLM providers; provider- and URL-agnostic with two slots plus a last-resort provider, all via repository secrets/variables prefixed `ENRICH_*`) `ingest.yml` (1st and 15th of each month at 04:00 UTC, plus manual dispatch with a date range — the mzalendo scrape into the prod database, reusing the shared `ENRICH_DATABASE_URL` secret), `news-feeds.yml` (every three hours — reads Kenyan outlets' RSS feeds into `news_articles`, no LLM, same secret), and `mzalendo-refresh.yml` (Mondays and Thursdays at 02:00 UTC — the no-LLM targets that re-read mzalendo: `bill-stages`, `bill-documents`, `bill-names`, `standings`; same secret). All of them exit with a notice when unconfigured, are idempotent, and never run on PRs.
+- PR checks (`rust-checks.yaml`) must stay hermetic: no network, LLM, or DB to pass. The intentional exceptions are the **scheduled crons**: `enrich.yml` (daily 03:00 UTC, plus manual dispatch — enrichment against the prod database and LLM providers; provider- and URL-agnostic with two slots plus a last-resort provider, all via repository secrets/variables prefixed `ENRICH_*`) `ingest.yml` (1st and 15th of each month at 04:00 UTC, plus manual dispatch with a date range — the mzalendo scrape into the prod database, reusing the shared `ENRICH_DATABASE_URL` secret), `news-feeds.yml` (every three hours — reads Kenyan outlets' RSS feeds into `news_articles`, no LLM, same secret), `parliament-refresh.yml` (Tuesdays and Fridays at 05:00 UTC — `parliament-sources`, then `parliament-transcripts --add-missing` over the last 60 days, then `parliament-sources` again for videos; no LLM, same secret), and `mzalendo-refresh.yml` (Mondays and Thursdays at 02:00 UTC — the no-LLM targets that re-read mzalendo: `bill-stages`, `bill-documents`, `bill-names`, `standings`; same secret). All of them exit with a notice when unconfigured, are idempotent, and never run on PRs.
 
 ## Working with the live site
 
-mzalendo.com is a third-party source: default ingest concurrency is 4 and tests use fixtures, not the network. When a page format breaks the parsers, the fix loop is: save the page as a fixture → reproduce against the fixture → patch the parser → add/extend the fixture test. Scrapers live in `crates/msingi/src/mzalendo/{current,archive,unified}` and `crates/msingi/src/parliament`; PDF extraction in `src/mzalendo/current/pdf.rs` rejects pages requiring OCR rather than guessing.
+mzalendo.com is a third-party source: default ingest concurrency is 4 and tests use fixtures, not the network. When a page format breaks the parsers, the fix loop is: save the page as a fixture → reproduce against the fixture → patch the parser → add/extend the fixture test. Scrapers live in `crates/msingi/src/{mzalendo,parliament,kenya_law}` (see Sources); PDF extraction in `src/hansard_pdf.rs` rejects pages requiring OCR rather than guessing.
