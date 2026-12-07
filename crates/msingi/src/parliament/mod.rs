@@ -18,7 +18,7 @@ use async_trait::async_trait;
 
 use crate::source::{CommitteeSource, HansardPdfSource, Source, SourceError, TranscriptSource};
 
-pub(crate) const BASE_URL: &str = "https://www.parliament.go.ke";
+pub(crate) const BASE_URL: &str = crate::urls::PARLIAMENT;
 
 pub use scraper::{ParliamentScraper, ScraperError};
 

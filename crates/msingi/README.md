@@ -1,6 +1,6 @@
-<!-- The code blocks in this file are compiled as doctests: lib.rs includes it as the
-     crate's top-level doc. Keep them marked `rust,no_run`, because they call live
-     sources and CI runs offline. -->
+<!-- The Rust code blocks in this file are compiled as doctests: lib.rs includes it as
+     the crate's top-level doc when every source feature is on. Keep them marked
+     `rust,no_run`, because they call live sources and CI runs offline. -->
 
 # msingi
 
@@ -13,6 +13,26 @@ The core library of [msingi](https://github.com/mwananchi-tech/msingi) (formerly
 | [kenyalaw.org](https://kenyalaw.org) | `msingi::kenya_law::KenyaLawScraper` | Every bill both Houses have published since 2013 |
 
 Where the data is the same, the scrapers return the same types: a transcript is a `HansardSitting` whichever source read it. Most types are re-exported at the crate root. The [source traits](#source-traits) let code work with any scraper that offers a kind of data.
+
+## Features
+
+Every source is a Cargo feature, and all three are on by default. Turn off the defaults to build only the sources you use: the HTTP client, HTML parser, PDF extractor and the other source-only dependencies are enabled by these features.
+
+| Feature | Default | What it turns on |
+|---|---|---|
+| `mzalendo` | yes | `msingi::mzalendo::MzalendoHansardScraper`; it needs both halves below |
+| `archive` | with `mzalendo` | the info.mzalendo.com half |
+| `current` | with `mzalendo` | the mzalendo.com half |
+| `parliament` | yes | `msingi::parliament::ParliamentScraper` |
+| `kenya-law` | yes | `msingi::kenya_law::KenyaLawScraper` |
+
+```toml
+# Kenya Law's bill listing only: no mzalendo or Parliament code, and none of
+# their HTTP, HTML or PDF dependencies.
+msingi = { git = "https://github.com/mwananchi-tech/msingi", default-features = false, features = ["kenya-law"] }
+```
+
+The mzalendo facade routes between the archive and current sites, so it is built from both halves. Enable `mzalendo` rather than `archive` or `current` alone: a single half has no public scraper of its own.
 
 ## mzalendo
 
@@ -140,6 +160,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `CommitteeSource` | A House's committees, each with its members and reports | | yes | |
 | `BillListSource` | A list of bills | yes | | yes |
 
+The traits each scraper implements come from the enabled features. `HansardPdfSource` and `CommitteeSource` are only implemented by Parliament, so they exist only with the `parliament` feature on.
+
 ```rust,no_run
 use msingi::kenya_law::KenyaLawScraper;
 use msingi::mzalendo::MzalendoHansardScraper;
@@ -164,4 +186,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A parameter can also take `&dyn BillListSource` when the scraper is chosen at run time.
 
-Each scraper has its own error type: `msingi::mzalendo::MzalendoScraperError`, `msingi::parliament::ScraperError` and `msingi::kenya_law::ScraperError`. The trait methods return `msingi::source::SourceError`, which wraps all three, so code written against a trait handles one error type.
+Each enabled scraper has its own error type: `msingi::mzalendo::MzalendoScraperError`, `msingi::parliament::ScraperError` and `msingi::kenya_law::ScraperError`. The trait methods return `msingi::source::SourceError`, which wraps the errors of the sources that are on, so code written against a trait handles one error type.

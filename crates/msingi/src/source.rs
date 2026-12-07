@@ -1,11 +1,14 @@
 //! What each source offers, as traits.
 //!
-//! Every source has its own scraper: mzalendo's [`crate::mzalendo::unified::MzalendoHansardScraper`],
-//! Parliament's [`crate::parliament::ParliamentScraper`] and Kenya Law's [`crate::kenya_law::KenyaLawScraper`].
-//! Each implements the traits for the data it has, in its own module, and
-//! returns the shared types, so ingest code can take "anything that lists
-//! bills" rather than one site. Two sources can offer the same data: both
-//! mzalendo's bill tracker and Kenya Law list bills.
+//! Every source has its own scraper: `MzalendoHansardScraper`, `ParliamentScraper`
+//! and `KenyaLawScraper`. Each implements the traits for the data it has, in its
+//! own module, and returns the shared types, so ingest code can take "anything
+//! that lists bills" rather than one site. Two sources can offer the same data:
+//! both mzalendo's bill tracker and Kenya Law list bills.
+//!
+//! Each trait is only as available as the sources that implement it: a build
+//! with the `parliament` feature off has no `HansardPdfSource` or
+//! `CommitteeSource`, and `SourceError` has no variant for that source.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -13,10 +16,13 @@ use serde::{Deserialize, Serialize};
 /// Any source's error.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
+    #[cfg(feature = "mzalendo")]
     #[error(transparent)]
     Mzalendo(#[from] crate::mzalendo::unified::MzalendoScraperError),
+    #[cfg(feature = "parliament")]
     #[error(transparent)]
     Parliament(#[from] crate::parliament::ScraperError),
+    #[cfg(feature = "kenya-law")]
     #[error(transparent)]
     KenyaLaw(#[from] crate::kenya_law::ScraperError),
 }
@@ -33,6 +39,7 @@ pub trait Source {
 }
 
 /// Lists Hansard PDFs and reads their cover pages.
+#[cfg(feature = "parliament")]
 #[async_trait]
 pub trait HansardPdfSource: Source + Sync {
     /// Every Hansard PDF one House lists for one parliament.
@@ -57,6 +64,7 @@ pub trait TranscriptSource: Source + Sync {
 }
 
 /// Lists a House's committees, with their members and reports.
+#[cfg(feature = "parliament")]
 #[async_trait]
 pub trait CommitteeSource: Source + Sync {
     /// The committees of a House in a parliament.
@@ -104,7 +112,12 @@ pub trait BillListSource: Source + Sync {
     async fn listed_bills(&self) -> Result<Vec<ListedBill>, SourceError>;
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "mzalendo",
+    feature = "parliament",
+    feature = "kenya-law"
+))]
 mod tests {
     use super::*;
 

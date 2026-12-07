@@ -1,6 +1,7 @@
-use chrono::{NaiveDate, NaiveTime};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+pub use crate::transcript::HansardSitting;
 pub use crate::types::House;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,40 +19,6 @@ pub struct HansardListing {
 pub enum HansardListingKind {
     Transcript,
     ExternalPdf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HansardSitting {
-    pub house: House,
-    pub date: NaiveDate,
-    pub day_of_week: String,
-    pub session_type: String,
-    pub time: Option<NaiveTime>,
-    pub summary: Option<String>,
-    pub sentiment: Option<String>,
-    pub pdf_url: Option<String>,
-    pub sections: Vec<HansardSection>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HansardSubsection {
-    pub title: String,
-    pub contributions: Vec<Contribution>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HansardSection {
-    pub section_type: String,
-    pub subsections: Vec<HansardSubsection>,
-    pub contributions: Vec<Contribution>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Contribution {
-    pub speaker_name: String,
-    pub speaker_url: Option<String>,
-    pub content: String,
-    pub procedural_notes: Vec<String>,
 }
 
 pub use crate::types::Member;

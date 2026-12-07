@@ -2,4 +2,4 @@ mod parser;
 pub(crate) mod scraper;
 pub(crate) mod types;
 
-pub(crate) const BASE_URL: &str = "https://mzalendo.com";
+pub(crate) const BASE_URL: &str = crate::urls::MZALENDO_CURRENT;

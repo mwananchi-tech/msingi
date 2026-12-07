@@ -48,10 +48,17 @@ build:
 ## Quality
 
 # Mirrors CI (.github/workflows/rust-checks.yaml). Run before pushing.
-check:
+check: feature-check
 	cargo fmt --all -- --check
 	cargo clippy -- -D warnings
 	cargo test --no-fail-fast
+
+# Each source feature must build and lint on its own, and with no defaults.
+feature-check:
+	cargo clippy -p msingi --all-targets --no-default-features -- -D warnings
+	for feature in archive current mzalendo parliament kenya-law parliament,kenya-law; do \
+		cargo clippy -p msingi --all-targets --no-default-features --features $$feature -- -D warnings || exit 1; \
+	done
 
 fmt:
 	cargo fmt --all
