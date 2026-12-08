@@ -2,6 +2,8 @@
 
 Browse Kenya's parliamentary record from the command line. Source routing is automatic: sittings before 2013-03-28 come from the archive, later ones from the current source, and ranges that span the cutoff are fetched from both in parallel and merged.
 
+**Before redistributing data** fetched with msingi, read [DATA_LICENSING.md](https://github.com/mwananchi-tech/msingi/blob/main/DATA_LICENSING.md). The data belongs to its sources, and the GPL covers only the code.
+
 ## Installation
 
 ```bash

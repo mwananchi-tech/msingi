@@ -2,6 +2,8 @@
 
 MCP server for accessing Kenyan Parliament hansard data. Exposes tools to list sittings, fetch transcripts, and look up member profiles for use with any MCP-compatible LLM client.
 
+**Before redistributing data** fetched with msingi, read [DATA_LICENSING.md](https://github.com/mwananchi-tech/msingi/blob/main/DATA_LICENSING.md). The data belongs to its sources, and the GPL covers only the code.
+
 Source routing is automatic: archive (`info.mzalendo.com`) is used for sittings before 2013-03-28, current (`mzalendo.com`) for those after, and both are merged in parallel for ranges that span the cutoff.
 
 ## Tools
