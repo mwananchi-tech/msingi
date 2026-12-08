@@ -110,6 +110,22 @@ The command is idempotent. Run it with `--dry-run` first: folding deletes rows.
 
 The scheduled runs don't pass the flag. Run `fix-sessions` first, then `parliament-sources --fold-copies --dry-run`, then `parliament-transcripts` for the sittings that now have Parliament's PDF.
 
+Some of those session conflicts are a sitting nobody holds. mzalendo sometimes has only the morning of a day Parliament also has an afternoon for, and the morning is often uploaded twice and labelled "Afternoon". `parliament-transcripts --add-missing` therefore adds a PDF for a held day when both of these hold:
+- its own start time gives a session we don't hold that day;
+- the start time is plausible (after 8 a.m.).
+
+A PDF with no start time on a held day is still left to `parliament-sources`.
+
+The fold guard also checks the day each copy's transcript records. mzalendo once filed 31 July 2024's afternoon under 1 August, and a fold on start times alone merged it into 1 August's sitting.
+
+Some of those session conflicts are a sitting nobody holds. mzalendo sometimes has only the morning of a day Parliament also has an afternoon for, and the morning is often uploaded twice and labelled "Afternoon". `parliament-transcripts --add-missing` therefore adds a PDF for a held day when both of these hold:
+- its own start time gives a session we don't hold that day;
+- the start time is plausible (after 8 a.m.).
+
+A PDF with no start time on a held day is still left to `parliament-sources`.
+
+The fold guard also checks the day each copy's transcript records. mzalendo once filed 31 July 2024's afternoon under 1 August, and a fold on start times alone merged it into 1 August's sitting.
+
 ### Re-extracting stored sittings (`reextract`)
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.

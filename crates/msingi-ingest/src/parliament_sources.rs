@@ -45,6 +45,9 @@ pub struct HeldSitting {
     pub youtube_url: Option<String>,
     /// When the transcript says the House met, if it says.
     pub start_time: Option<NaiveTime>,
+    /// The day the transcript itself records. mzalendo now and then files a
+    /// sitting under the next day.
+    pub recorded_date: Option<NaiveDate>,
 }
 
 /// What the session of a listed PDF is known from.
@@ -202,16 +205,20 @@ fn sole_listing(
         == 1
 }
 
-/// Whether every one of `copies` says it met in `session`. A label alone is
-/// not enough: mzalendo labels the National Assembly's 9.30 a.m. sittings
-/// "Afternoon Sitting", and folding on that label would fold the morning
-/// into the afternoon. A sitting with no start time, or one too early to be
-/// real, keeps the group apart.
-fn all_met_in(copies: &[&HeldSitting], session: &str) -> bool {
+/// Whether every one of `copies` says it met in `session` on `date`. A label
+/// alone is not enough: mzalendo labels the National Assembly's 9.30 a.m.
+/// sittings "Afternoon Sitting", and folding on that label would fold the
+/// morning into the afternoon. It also files a sitting under the next day
+/// now and then (31 July 2024's afternoon under 1 August). A sitting with no
+/// start time, one too early to be real, or one recording another day keeps
+/// the group apart.
+fn all_met_in(copies: &[&HeldSitting], session: &str, date: NaiveDate) -> bool {
     copies.iter().all(|copy| {
-        copy.start_time.is_some_and(|time| {
-            time >= crate::sessions::EARLIEST_SITTING && session_from_start_time(time) == session
-        })
+        copy.recorded_date == Some(date)
+            && copy.start_time.is_some_and(|time| {
+                time >= crate::sessions::EARLIEST_SITTING
+                    && session_from_start_time(time) == session
+            })
     })
 }
 
@@ -700,7 +707,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                 .into_iter()
                 .filter(|s| sitting_ids.contains(&s.id))
                 .collect::<Vec<_>>()
-            && all_met_in(&copies, session)
+            && all_met_in(&copies, session, listing.date)
         {
             let mut copies = copies;
             // Keep the copy with a video: its captions and timestamps are
@@ -935,6 +942,7 @@ mod tests {
             pdf_url: None,
             youtube_url: None,
             start_time: None,
+            recorded_date: NaiveDate::from_ymd_opt(2026, 11, 25),
         }
     }
 
@@ -1074,12 +1082,23 @@ mod tests {
             start_time: NaiveTime::from_hms_opt(h, m, 0),
             ..sitting(n, Some(PM))
         };
-        assert!(all_met_in(&[&met(1, 14, 30), &met(2, 14, 30)], PM));
+        let day = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        assert!(all_met_in(&[&met(1, 14, 30), &met(2, 14, 30)], PM, day));
         // A 9.30 a.m. sitting labelled "Afternoon" by mzalendo.
-        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 9, 30)], PM));
+        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 9, 30)], PM, day));
         // A misread start, or none at all.
-        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 7, 50)], PM));
-        assert!(!all_met_in(&[&met(1, 14, 30), &sitting(2, Some(PM))], PM));
+        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 7, 50)], PM, day));
+        assert!(!all_met_in(
+            &[&met(1, 14, 30), &sitting(2, Some(PM))],
+            PM,
+            day
+        ));
+        // The day before's afternoon, filed under this day.
+        let filed_late = HeldSitting {
+            recorded_date: day.pred_opt(),
+            ..met(2, 14, 30)
+        };
+        assert!(!all_met_in(&[&met(1, 14, 30), &filed_late], PM, day));
     }
 
     #[test]
