@@ -1498,7 +1498,19 @@ impl EnrichCmd {
                         news::feed_page_url(feed, page)
                     };
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    let parsed = match fetch_text(&client, &url).await {
+                    // A feed's first page gets one retry: a CDN once answered
+                    // Nation's working feed with a 404, and the feed only
+                    // holds its latest 25 stories, so a missed run can lose
+                    // some. A failed older page just ends the walk.
+                    let fetched = match fetch_text(&client, &url).await {
+                        Err(error) if page == 1 => {
+                            log::info!("news-feeds: {} {url}: {error}, retrying", outlet.name);
+                            tokio::time::sleep(FEED_RETRY_DELAY).await;
+                            fetch_text(&client, &url).await
+                        }
+                        fetched => fetched,
+                    };
+                    let parsed = match fetched {
                         Ok(xml) => news::parse_feed(&xml, outlet.name)
                             .map_err(|e| format!("unreadable feed: {e}")),
                         Err(error) => Err(error),
@@ -1779,6 +1791,9 @@ fn news_client() -> reqwest::Client {
 }
 
 /// GET a page as text, treating any non-success status as an error.
+/// How long to wait before retrying a feed whose first page failed.
+const FEED_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
     let response = client.get(url).send().await.map_err(|e| e.to_string())?;
     let status = response.status();
