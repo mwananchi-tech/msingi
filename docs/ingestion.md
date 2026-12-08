@@ -60,7 +60,7 @@ For each attached sitting:
 3. If the transcript then reads the same as the one held, only the source is recorded (`raw_json.source`, `url`, `pdf_url`, `sittings.source`). A sitting summary that matched the old transcript is kept fresh, since the words did not change.
 4. If it differs, the sitting is reconciled like any ingest: derived rows are replaced, and changed summaries go stale. The run logs each such sitting with its speech and word counts.
 
-A sitting already read from Parliament is skipped without loading its transcript, and `ingest --refresh-existing` from mzalendo skips it too, so a refresh never takes a transcript back. After a fix to the PDF parser, `--reparse` reads those sittings' PDFs again as well.
+A sitting already read from Parliament is skipped without loading its transcript, and `ingest --refresh-existing` from mzalendo skips it too, so a refresh never takes a transcript back. After a fix to the PDF parser, `--reparse` reads those sittings' PDFs again as well. A reparse of every sitting takes about 13 hours. If one stops part-way, `--skip FILE` leaves out the PDF URLs listed in the file, one per line, so a restart carries on instead of starting over. The `Fetching Hansard PDF:` lines of the stopped run's log give that list; drop the last one, which may not have been written.
 
 Each held transcript is loaded only when its sitting is reached. All of them together are hundreds of megabytes, more than Supabase's connection pooler passes in one result. The run is recorded under `parliament-go-ke` with `operation = "parliament_transcripts"`.
 
