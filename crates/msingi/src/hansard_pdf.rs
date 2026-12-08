@@ -120,7 +120,7 @@ static OLD_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static OFFICE_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?P<speaker>The [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^:]{{1,80}}?\))\s*:\s*(?P<content>.*)$"
+        r"^(?P<speaker>(?:The|(?:His|Her) Excellency the) [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^:]{{1,80}}?\))\s*:\s*(?P<content>.*)$"
     ))
     .expect("valid office speaker regex")
 });
@@ -509,6 +509,8 @@ fn is_major_heading(text: &str) -> bool {
             | "COMMITTEE OF THE WHOLE"
             | "COMMITTEE OF THE WHOLE HOUSE"
             | "ADJOURNMENT"
+            // A joint sitting's address by the President.
+            | "PRESIDENTIAL ADDRESS"
     )
 }
 
@@ -544,6 +546,14 @@ fn is_procedural_note(text: &str) -> bool {
             || (text.starts_with('[') && text.ends_with(']')))
 }
 
+/// Whether a block is only a date, like a page header's "Thursday, 9th
+/// November 2023", with nothing else around it.
+fn is_bare_date(block: &str) -> bool {
+    DATE_RE.find(block).is_some_and(|date| {
+        block[..date.start()].trim().is_empty() && block[date.end()..].trim().is_empty()
+    })
+}
+
 fn parse_sections(blocks: &[String]) -> Vec<HansardSection> {
     let mut sections = Vec::new();
     let mut section: Option<HansardSection> = None;
@@ -551,7 +561,10 @@ fn parse_sections(blocks: &[String]) -> Vec<HansardSection> {
     let mut contribution: Option<Contribution> = None;
 
     for block in blocks {
-        if block == "THE HANSARD" || DATE_RE.is_match(block) {
+        // A page's running header: the bare date or "THE HANSARD". Speech
+        // that mentions a date, as in "the House stands adjourned until
+        // Tuesday, 14th November 2023", is kept.
+        if block == "THE HANSARD" || is_bare_date(block) {
             continue;
         }
         if is_heading(block) {
@@ -895,6 +908,57 @@ Petition.
         let sitting = parse_sitting(&text, "https://www.parliament.go.ke/y.pdf").unwrap();
         assert_eq!(sitting.house, House::Joint);
         assert_eq!(sitting.session_type, "Afternoon Sitting");
+    }
+
+    #[tokio::test]
+    async fn a_joint_sitting_keeps_the_presidents_address_and_dated_speech() {
+        let bytes = std::fs::read("fixtures/parliament/hansard_pdf_joint_sitting_2023.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let sitting = parse_sitting(&text, "https://www.parliament.go.ke/x.pdf").unwrap();
+
+        // "His Excellency the President (Hon. (Dr) William Ruto):" names the
+        // speaker, and the address is a section of its own.
+        let address = sitting
+            .sections
+            .iter()
+            .find(|section| section.section_type == "PRESIDENTIAL ADDRESS")
+            .expect("a PRESIDENTIAL ADDRESS section");
+        let speech = &address.subsections[0].contributions[0];
+        assert_eq!(
+            speech.speaker_name,
+            "His Excellency the President (Hon. (Dr) William Ruto)"
+        );
+        assert!(
+            speech
+                .content
+                .starts_with("Thank you very much, Hon. Members.")
+        );
+        assert!(speech.content.len() > 40_000);
+
+        // The Speakers' closing turns name the next sitting's date, and are
+        // kept rather than read as a page header.
+        let adjournment = sitting
+            .sections
+            .iter()
+            .find(|section| section.section_type == "ADJOURNMENT")
+            .expect("an ADJOURNMENT section");
+        assert!(adjournment.contributions.iter().any(|c| c.speaker_name
+            == "The Speaker of the Senate (Hon. Amason Kingi)"
+            && c.content.contains("Hon. Members, please, be upstanding.")));
+        assert!(adjournment.contributions.iter().any(|c| {
+            c.content
+                .contains("stands adjourned until Tuesday, 14th November 2023")
+        }));
+    }
+
+    #[test]
+    fn only_a_bare_date_is_a_page_header() {
+        assert!(is_bare_date("Thursday, 9th November 2023"));
+        assert!(is_bare_date(" Tuesday, 14th November, 2023 "));
+        assert!(!is_bare_date(
+            "Hon. Members, the National Assembly now stands adjourned until Tuesday, 14th November 2023 at 2.30 p.m."
+        ));
     }
 
     #[test]
