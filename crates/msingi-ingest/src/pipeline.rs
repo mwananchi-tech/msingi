@@ -700,7 +700,8 @@ impl<S: DataStore> IngestPipeline<S> {
     /// listing, in the date range, for a House and day we hold no sitting
     /// for, or for a session of a held day that we don't hold. Each is read
     /// from the PDF, checked against the listing's House and date, and
-    /// stored as a new sitting whose identity is the PDF.
+    /// stored as a new sitting whose identity is the PDF. A PDF dated before
+    /// `parliament`'s first sitting is never added.
     ///
     /// A held session is left to `parliament-sources`, which attaches the
     /// PDF to the held sitting. On a held day, a new session is added only
@@ -757,6 +758,10 @@ impl<S: DataStore> IngestPipeline<S> {
             .iter()
             .map(|(house, date, _)| (house.clone(), *date))
             .collect();
+        // Parliament's listing for a parliament also carries the previous
+        // one's last PDFs (the 13th's lists May and June 2022): never add a
+        // sitting from before the parliament began.
+        let start = start.max(msingi::dates::parliament_first_sitting(parliament));
         let mut run = RunAccumulator::default();
         let mut stats = NewParliamentSittings::default();
         for house in [msingi::House::NationalAssembly, msingi::House::Senate] {
