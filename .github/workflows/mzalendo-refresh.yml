@@ -80,6 +80,7 @@ jobs:
       - name: Refresh from mzalendo
         env:
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          DB_SIZE_LIMIT_MB: ${{ vars.ENRICH_DB_SIZE_LIMIT_MB }}
           RUN_KENYA_LAW_BILLS: ${{ github.event_name != 'workflow_dispatch' || inputs.kenya_law_bills }}
           RUN_BILL_STAGES: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_stages }}
           RUN_BILL_DOCUMENTS: ${{ github.event_name != 'workflow_dispatch' || inputs.bill_documents }}

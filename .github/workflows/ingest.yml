@@ -61,6 +61,7 @@ jobs:
         env:
           # The prod database, shared with the enrichment workflow.
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          DB_SIZE_LIMIT_MB: ${{ vars.ENRICH_DB_SIZE_LIMIT_MB }}
         run: |
           set -u
           if [ -z "${DATABASE_URL:-}" ]; then
