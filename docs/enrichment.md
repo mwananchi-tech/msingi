@@ -355,7 +355,9 @@ Comment feeds are skipped.
 
 Feeds only hold the last day or so. Paged feeds (WordPress, `?paged=N`) are
 read back until 36 hours ago or ten pages; a feed that ignores the parameter
-returns page one again, which adds nothing new and ends the walk. Each story
+returns page one again, which adds nothing new and ends the walk. A feed whose
+first page fails is retried once after five seconds: Nation's CDN has answered
+its working feed with a one-off 404, and that feed holds only 25 stories. Each story
 is stored once by URL in `news_articles`: headline, outlet, publication date,
 image, and the first 400 characters of the feed's description as plain text.
 The snippet is used only for matching and is never shown. Article text is
