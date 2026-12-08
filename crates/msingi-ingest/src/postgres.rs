@@ -78,6 +78,8 @@ const SITTING_CAPTIONS_MIGRATION: &str = include_str!("../migrations/0034_sittin
 #[cfg(test)]
 const PARTY_ABBREVIATION_MIGRATION: &str =
     include_str!("../migrations/0035_party_abbreviation.sql");
+#[cfg(test)]
+const SUMMARY_SEARCH_MIGRATION: &str = include_str!("../migrations/0036_summary_search.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -229,6 +231,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0034_sitting_captions.sql"),
     "\n",
     include_str!("../migrations/0035_party_abbreviation.sql"),
+    "\n",
+    include_str!("../migrations/0036_summary_search.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -3423,8 +3427,8 @@ mod tests {
         SITTING_CAPTIONS_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
         SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
         SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
-        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
-        UPDATE_SITTING_SQL,
+        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, SUMMARY_SEARCH_MIGRATION,
+        UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -3486,7 +3490,27 @@ mod tests {
         assert!(committees_position < captions_position);
         let party_position = MIGRATIONS.find(PARTY_ABBREVIATION_MIGRATION).unwrap();
         assert!(captions_position < party_position);
-        assert!(MIGRATIONS.ends_with(PARTY_ABBREVIATION_MIGRATION));
+        let summary_search_position = MIGRATIONS.find(SUMMARY_SEARCH_MIGRATION).unwrap();
+        assert!(party_position < summary_search_position);
+        assert!(MIGRATIONS.ends_with(SUMMARY_SEARCH_MIGRATION));
+    }
+
+    #[test]
+    fn summary_search_migration_is_idempotent_and_generated() {
+        for table in ["bills", "topics"] {
+            assert!(SUMMARY_SEARCH_MIGRATION.contains(&format!(
+                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS search_vector tsvector"
+            )));
+            assert!(SUMMARY_SEARCH_MIGRATION.contains(&format!(
+                "CREATE INDEX IF NOT EXISTS {table}_search_vector_idx"
+            )));
+        }
+        assert_eq!(
+            SUMMARY_SEARCH_MIGRATION
+                .matches("GENERATED ALWAYS AS")
+                .count(),
+            2
+        );
     }
 
     #[test]

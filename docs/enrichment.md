@@ -104,6 +104,8 @@ The sitting summary prompt asks for fixed markdown sections (Bills and Legislati
 
 `transcript_to_text` renders a sitting's stored `raw_json` (camelCase keys) into `[Speaker]: content` lines under `##` section / `###` subsection headings; appearance-level prompts ship the whole transcript and tell the model to focus on one section.
 
+Bill and topic summaries are also searchable. Migration 0036 gives `bills` and `topics` a generated `search_vector` column: the name or title at weight A and the summary at weight B, with a GIN index on each. Postgres recomputes it whenever enrichment writes a summary or `bill-names` corrects a name, so no target writes it. Bunge Hub's search reads it, ranking title matches above matches only a summary makes.
+
 ## The youtube target (no LLM)
 
 `youtube` is enrichment without a model. It runs three stages per pending sitting, reusing whatever already landed:
