@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+
+mod sitting_rows;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -1297,206 +1299,9 @@ impl DataStore for PostgresStore {
                 .await?;
         }
 
-        for (speaker, speech_count) in speakers {
-            let (speaker_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO speakers (id, name, url, house, parliament)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4)
-                ON CONFLICT (name, url, house, parliament) DO UPDATE
-                    SET name = EXCLUDED.name
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(&speaker.name)
-            .bind(speaker.url.as_deref())
-            .bind(sitting.house.to_string())
-            .bind(parliament)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO sitting_speakers
-                    (sitting_id, speaker_id, speech_count, active, input_hash)
-                VALUES ($1, $2, $3, true, md5($3::text))
-                ON CONFLICT (sitting_id, speaker_id) DO UPDATE SET
-                    speech_count = EXCLUDED.speech_count,
-                    active = true,
-                    last_seen_at = now(),
-                    input_hash = EXCLUDED.input_hash
-                "#,
-            )
-            .persistent(false)
-            .bind(sitting_id)
-            .bind(speaker_id)
-            .bind(*speech_count as i32)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        for mention in bill_mentions {
-            let (bill_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO bills (id, name, bill_number, year, sponsor, updated_at)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, now())
-                ON CONFLICT (name) DO UPDATE SET
-                    bill_number = COALESCE(EXCLUDED.bill_number, bills.bill_number),
-                    year = COALESCE(EXCLUDED.year, bills.year),
-                    sponsor = COALESCE(EXCLUDED.sponsor, bills.sponsor),
-                    updated_at = now()
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(&mention.bill.name)
-            .bind(mention.bill.bill_number.as_deref())
-            .bind(mention.bill.year)
-            .bind(mention.bill.sponsor.as_deref())
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let (mention_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO bill_mentions
-                    (id, bill_id, sitting_id, house, date, stage, section_title,
-                     speech_count, active)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, $5, $6, $7, true)
-                ON CONFLICT (bill_id, sitting_id, stage) DO UPDATE SET
-                    house = EXCLUDED.house,
-                    date = EXCLUDED.date,
-                    section_title = EXCLUDED.section_title,
-                    speech_count = EXCLUDED.speech_count,
-                    active = true,
-                    last_seen_at = now()
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(bill_id)
-            .bind(sitting_id)
-            .bind(sitting.house.to_string())
-            .bind(sitting.date)
-            .bind(mention.stage.as_deref())
-            .bind(&mention.section_title)
-            .bind(mention.speech_count as i32)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            for contributor in &mention.contributors {
-                let (speaker_id,): (Uuid,) = sqlx::query_as(
-                    r#"
-                    INSERT INTO speakers (id, name, url, house, parliament)
-                    VALUES (uuid_generate_v4(), $1, $2, $3, $4)
-                    ON CONFLICT (name, url, house, parliament) DO UPDATE
-                        SET name = EXCLUDED.name
-                    RETURNING id
-                    "#,
-                )
-                .persistent(false)
-                .bind(&contributor.name)
-                .bind(contributor.url.as_deref())
-                .bind(sitting.house.to_string())
-                .bind(parliament)
-                .fetch_one(&mut *tx)
-                .await?;
-                sqlx::query(
-                    r#"
-                    INSERT INTO bill_mention_speakers
-                        (bill_mention_id, speaker_id, speech_count, contributions_text,
-                         active, input_hash)
-                    VALUES ($1, $2, $3, $4, true,
-                            md5($3::text || chr(31) || COALESCE($4, '')))
-                    ON CONFLICT (bill_mention_id, speaker_id) DO UPDATE SET
-                        summary_stale_at = CASE
-                            WHEN bill_mention_speakers.summary IS NOT NULL
-                             AND bill_mention_speakers.input_hash IS DISTINCT FROM EXCLUDED.input_hash
-                            THEN COALESCE(bill_mention_speakers.summary_stale_at, now())
-                            ELSE bill_mention_speakers.summary_stale_at
-                        END,
-                        speech_count = EXCLUDED.speech_count,
-                        contributions_text = EXCLUDED.contributions_text,
-                        active = true,
-                        last_seen_at = now(),
-                        input_hash = EXCLUDED.input_hash
-                    "#,
-                )
-                .persistent(false)
-                .bind(mention_id)
-                .bind(speaker_id)
-                .bind(contributor.speech_count as i32)
-                .bind(&contributor.contributions_text)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
-        for topic in topics {
-            let (topic_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO topics
-                    (id, sitting_id, section_type, title, speech_count, active)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, true)
-                ON CONFLICT (sitting_id, section_type, title) DO UPDATE SET
-                    speech_count = EXCLUDED.speech_count,
-                    active = true,
-                    last_seen_at = now()
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(sitting_id)
-            .bind(&topic.section_type)
-            .bind(&topic.title)
-            .bind(topic.speech_count as i32)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            for contributor in &topic.contributors {
-                let (speaker_id,): (Uuid,) = sqlx::query_as(
-                    r#"
-                    INSERT INTO speakers (id, name, url, house, parliament)
-                    VALUES (uuid_generate_v4(), $1, $2, $3, $4)
-                    ON CONFLICT (name, url, house, parliament) DO UPDATE
-                        SET name = EXCLUDED.name
-                    RETURNING id
-                    "#,
-                )
-                .persistent(false)
-                .bind(&contributor.speaker.name)
-                .bind(contributor.speaker.url.as_deref())
-                .bind(sitting.house.to_string())
-                .bind(parliament)
-                .fetch_one(&mut *tx)
-                .await?;
-                sqlx::query(
-                    r#"
-                    INSERT INTO topic_speakers
-                        (topic_id, speaker_id, speech_count, contributions_text, active, input_hash)
-                    VALUES ($1, $2, $3, $4, true,
-                            md5($3::text || chr(31) || COALESCE($4, '')))
-                    ON CONFLICT (topic_id, speaker_id) DO UPDATE SET
-                        summary_stale_at = CASE
-                            WHEN topic_speakers.summary IS NOT NULL
-                             AND topic_speakers.input_hash IS DISTINCT FROM EXCLUDED.input_hash
-                            THEN COALESCE(topic_speakers.summary_stale_at, now())
-                            ELSE topic_speakers.summary_stale_at
-                        END,
-                        speech_count = EXCLUDED.speech_count,
-                        contributions_text = EXCLUDED.contributions_text,
-                        active = true,
-                        last_seen_at = now(),
-                        input_hash = EXCLUDED.input_hash
-                    "#,
-                )
-                .persistent(false)
-                .bind(topic_id)
-                .bind(speaker_id)
-                .bind(contributor.speech_count as i32)
-                .bind(&contributor.contributions_text)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
+        // One upsert per table rather than per row (#76).
+        let rows = sitting_rows::SittingRows::plan(speakers, bill_mentions, topics);
+        sitting_rows::write(&mut tx, sitting_id, sitting, parliament, &rows).await?;
 
         // Parent hashes include the active contributor hashes, so appearance
         // and journey summaries become stale when contribution input changes.
@@ -1632,9 +1437,14 @@ impl DataStore for PostgresStore {
         &self,
         parliament: &str,
     ) -> Result<Vec<ParliamentTranscriptTarget>> {
-        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        let parliament_source = serde_json::to_value(msingi::DataSource::Parliament)?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
             r#"
-            SELECT DISTINCT ON (s.id) s.id, ss.source_url, s.raw_json
+            SELECT DISTINCT ON (s.id) s.id, ss.source_url,
+                   coalesce(s.raw_json->>'source' = $3, false)
             FROM sitting_sources ss
             JOIN data_sources ds ON ds.id = ss.data_source_id
             JOIN sittings s ON s.id = ss.sitting_id
@@ -1645,15 +1455,18 @@ impl DataStore for PostgresStore {
         .persistent(false)
         .bind(PARLIAMENT_SOURCE_KEY)
         .bind(parliament)
+        .bind(&parliament_source)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(sitting_id, pdf_url, held)| ParliamentTranscriptTarget {
-                sitting_id,
-                pdf_url,
-                held,
-            })
+            .map(
+                |(sitting_id, pdf_url, from_parliament)| ParliamentTranscriptTarget {
+                    sitting_id,
+                    pdf_url,
+                    from_parliament,
+                },
+            )
             .collect())
     }
 
@@ -2143,16 +1956,16 @@ impl DataStore for PostgresStore {
         Ok(rows)
     }
 
-    async fn stored_sittings(
+    async fn stored_sitting_ids(
         &self,
         start: Option<NaiveDate>,
         end: Option<NaiveDate>,
-    ) -> Result<Vec<(String, serde_json::Value)>> {
-        let rows: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
+    ) -> Result<Vec<Uuid>> {
+        Ok(sqlx::query_scalar(
             r#"
-            SELECT parliament, raw_json
+            SELECT id
             FROM sittings
-            WHERE raw_json ? 'sections'
+            WHERE raw_json ? 'sections' AND parliament IS NOT NULL
               AND ($1::date IS NULL OR date >= $1)
               AND ($2::date IS NULL OR date <= $2)
             ORDER BY date, id
@@ -2162,11 +1975,20 @@ impl DataStore for PostgresStore {
         .bind(start)
         .bind(end)
         .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(parliament, raw)| Some((parliament?, raw)))
-            .collect())
+        .await?)
+    }
+
+    async fn stored_sitting(
+        &self,
+        sitting_id: Uuid,
+    ) -> Result<Option<(Option<String>, serde_json::Value)>> {
+        Ok(sqlx::query_as(
+            "SELECT parliament, raw_json FROM sittings WHERE id = $1 AND raw_json ? 'sections'",
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>> {
