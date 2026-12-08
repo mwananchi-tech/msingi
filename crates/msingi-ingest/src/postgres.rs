@@ -75,6 +75,9 @@ const KENYA_LAW_MIGRATION: &str = include_str!("../migrations/0032_kenya_law.sql
 const COMMITTEES_MIGRATION: &str = include_str!("../migrations/0033_committees.sql");
 #[cfg(test)]
 const SITTING_CAPTIONS_MIGRATION: &str = include_str!("../migrations/0034_sitting_captions.sql");
+#[cfg(test)]
+const PARTY_ABBREVIATION_MIGRATION: &str =
+    include_str!("../migrations/0035_party_abbreviation.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -224,6 +227,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0033_committees.sql"),
     "\n",
     include_str!("../migrations/0034_sitting_captions.sql"),
+    "\n",
+    include_str!("../migrations/0035_party_abbreviation.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -3414,11 +3419,12 @@ mod tests {
         FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
         INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
         KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS,
-        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, SITTING_CAPTIONS_MIGRATION,
-        SITTING_PARLIAMENT_MIGRATION, SITTING_SECTION_TIMESTAMPS_MIGRATION,
-        SITTING_TRANSCRIPT_SEGMENTS_MIGRATION, SITTING_YOUTUBE_TRANSCRIPT_MIGRATION,
-        SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION, SPEAKER_NAME_CHECK_MIGRATION,
-        SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
+        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, PARTY_ABBREVIATION_MIGRATION,
+        SITTING_CAPTIONS_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
+        SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
+        SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
+        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
+        UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -3478,7 +3484,9 @@ mod tests {
         let captions_position = MIGRATIONS.find(SITTING_CAPTIONS_MIGRATION).unwrap();
         assert!(segments_position < captions_position);
         assert!(committees_position < captions_position);
-        assert!(MIGRATIONS.ends_with(SITTING_CAPTIONS_MIGRATION));
+        let party_position = MIGRATIONS.find(PARTY_ABBREVIATION_MIGRATION).unwrap();
+        assert!(captions_position < party_position);
+        assert!(MIGRATIONS.ends_with(PARTY_ABBREVIATION_MIGRATION));
     }
 
     #[test]
