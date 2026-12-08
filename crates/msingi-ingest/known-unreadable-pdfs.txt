@@ -1,0 +1,12 @@
+# Parliament Hansard PDFs the parser can't read yet. The scheduled
+# parliament-refresh run passes this file to `parliament-transcripts --skip`,
+# so these known failures don't fail every run. Their sittings keep
+# mzalendo's transcript, or aren't held. Remove a line once the parser can
+# read the PDF. One URL per line; lines starting with # are ignored. (#202)
+
+# NA 2024-03-20 (P): page 43 needs OCR
+https://www.parliament.go.ke/sites/default/files/2024-05/Hansard%20Report%20-%20Wednesday%2C%2020th%20March%202024%20%28P%29.pdf
+# NA 2022-09-08 (A): the 13th Parliament's first sitting; no sections are parsed
+https://www.parliament.go.ke/sites/default/files/2022-09/Hansard%20Report%20-%20Thursday%2C%208th%20September%202022%20%28A%29_0.pdf
+# Senate 2025-06-11: a meeting record whose cover names no House
+https://www.parliament.go.ke/sites/default/files/2025-06/Report%20-%20Meeting%20of%20the%20Senate%20on%20Wednesday%2C%2011th%20June%2C%202025%20at%209.30%20a.m..pdf

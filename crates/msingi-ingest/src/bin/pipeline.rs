@@ -214,8 +214,10 @@ struct ParliamentTranscriptsCmd {
     #[arg(long)]
     reparse: bool,
 
-    /// A file of PDF URLs to leave out, one per line: those a stopped
-    /// --reparse already read, so a restart carries on where it stopped
+    /// A file of PDF URLs to leave out, one per line (lines starting with #
+    /// are ignored): those a stopped --reparse already read, so a restart
+    /// carries on where it stopped, or PDFs the parser can't read yet
+    /// (crates/msingi-ingest/known-unreadable-pdfs.txt)
     #[arg(long, value_name = "FILE")]
     skip: Option<std::path::PathBuf>,
 
@@ -239,7 +241,7 @@ impl ParliamentTranscriptsCmd {
                 Ok(text) => text
                     .lines()
                     .map(str::trim)
-                    .filter(|line| !line.is_empty())
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
                     .map(str::to_owned)
                     .collect(),
                 Err(e) => {

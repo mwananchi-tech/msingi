@@ -73,6 +73,7 @@ jobs:
             echo "::endgroup::"
           }
           run parliament-sources --parliament 13th-parliament
-          run parliament-transcripts --parliament 13th-parliament --add-missing --start-date "$start"
+          run parliament-transcripts --parliament 13th-parliament --add-missing --start-date "$start" \
+            --skip crates/msingi-ingest/known-unreadable-pdfs.txt
           run parliament-sources --parliament 13th-parliament
           exit $failed
