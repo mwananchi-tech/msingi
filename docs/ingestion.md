@@ -88,6 +88,21 @@ A joint sitting of the National Assembly and the Senate, such as the President's
 - **Speakers.** A joint sitting's speakers are matched against members of both Houses.
 - **Merging existing copies.** `msingi-pipeline merge-joint-sittings [--dry-run]` folds the copies held before this into one sitting per day. A row counts as a joint sitting when it's labelled one, or when its transcript opens with the joint heading. The row Parliament's PDF is attached to survives, else the National Assembly's. It takes the others' sources, and any video or captions it lacks, and the others are deleted with their derived rows, which only repeat its own. The command is idempotent; a second run folds nothing.
 
+### Sessions (`fix-sessions`)
+
+A sitting's session (morning, afternoon or evening) comes from its transcript's start time: "The House met at 9.30 a.m." is a morning sitting. Before noon is morning, before 5 p.m. afternoon, and later evening (`msingi::hansard_pdf::session_from_start_time`). A source's label is used only when the PDF gives no start time. That matters because mzalendo titles the National Assembly's 9.30 a.m. Wednesday and Thursday sittings "Afternoon Sitting", and Parliament's file names often leave the session out (#202).
+
+`msingi-pipeline fix-sessions [--dry-run]` repairs held sittings labelled before this:
+
+- **Relabel.** Each sitting's session is set from its start time, in the column and in `raw_json`. A start time before 8 a.m. is taken as a misread, and that sitting keeps its label.
+- **Fold copies.** Sittings that then share a House, day and session are folded into one, but only when their first five speeches are the same. That covers a sitting mzalendo uploaded twice. As with `merge-joint-sittings`:
+  - The survivor is the one Parliament's PDF is attached to, else the fullest.
+  - It takes the copies' sources, and any video, captions and section timestamps it lacks.
+  - The copies are deleted with their derived rows.
+- **Review.** Sittings that share a session but open differently are left apart and listed. Examples are a Senate special sitting held the same afternoon as the main one, a PDF Parliament filed under the wrong day, and Parliament's and mzalendo's copies of one sitting, whose text is extracted differently.
+
+The command is idempotent. Run it with `--dry-run` first: folding deletes rows.
+
 ### Re-extracting stored sittings (`reextract`)
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.

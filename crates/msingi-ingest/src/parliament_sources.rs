@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use chrono::{NaiveDate, NaiveTime, Timelike};
+use chrono::{NaiveDate, NaiveTime};
 use msingi::dates::month_number;
 use msingi::source::HansardPdfSource;
 use msingi::{House, ParliamentHansardListing, SkippedHansardRow};
@@ -179,11 +179,7 @@ pub fn match_listing(
 
 /// The session a sitting that met at `time` is filed under.
 pub fn session_from_start_time(time: NaiveTime) -> &'static str {
-    match time.hour() {
-        0..12 => "Morning Sitting",
-        12..17 => "Afternoon Sitting",
-        _ => "Evening Sitting",
-    }
+    msingi::hansard_pdf::session_from_start_time(time)
 }
 
 /// A held session in canonical form. Sources label sessions loosely

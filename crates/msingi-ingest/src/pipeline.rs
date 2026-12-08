@@ -806,7 +806,11 @@ impl<S: DataStore> IngestPipeline<S> {
                     run.record_already_ingested();
                     continue;
                 }
-                if let Some(session) = listing.session_type.as_deref() {
+                // The PDF's start time decides the session; the listing's file
+                // name only fills in when the PDF gives none (#202).
+                if sitting.start_time.is_none()
+                    && let Some(session) = listing.session_type.as_deref()
+                {
                     sitting.session_type = session.to_owned();
                 }
                 if self.dry_run {

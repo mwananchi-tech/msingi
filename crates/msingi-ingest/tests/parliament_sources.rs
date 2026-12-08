@@ -282,3 +282,134 @@ async fn a_joint_sitting_listed_by_both_houses_is_added_once() {
         .await
         .unwrap();
 }
+
+/// Folding a copy of a sitting keeps everything the copy had that the
+/// survivor lacks, and relabelling reaches the stored transcript (#202).
+#[tokio::test]
+#[ignore = "requires the explicitly configured local integration database"]
+async fn a_folded_copy_hands_over_its_sources_captions_and_timestamps() {
+    use msingi_ingest::sessions::{SessionFold, SessionRelabel, SessionRepairPlan};
+
+    let database_url = std::env::var("MSINGI_TEST_DATABASE_URL")
+        .expect("MSINGI_TEST_DATABASE_URL must be explicitly set");
+    assert_eq!(database_url, LOCAL_TEST_DATABASE_URL);
+
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    let mut test_lock = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(734821950)")
+        .execute(&mut *test_lock)
+        .await
+        .unwrap();
+    let store = PostgresStore::from_pool(pool.clone());
+    store.migrate().await.unwrap();
+
+    let marker = Uuid::new_v4();
+    let parliament = format!("test-parliament-sources-{marker}");
+    let document = 900_000_000 + (marker.as_u128() % 99_000_000) as u64;
+    let survivor = store
+        .reconcile_sitting(
+            &sitting(document, "Afternoon Sitting"),
+            &parliament,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap()
+        .sitting_id;
+    let copy = store
+        .reconcile_sitting(
+            &sitting(document + 1, "Afternoon Sitting"),
+            &parliament,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap()
+        .sitting_id;
+    assert_ne!(survivor, copy);
+    sqlx::query(
+        "UPDATE sittings SET youtube_url = 'https://www.youtube.com/watch?v=x' WHERE id = $1",
+    )
+    .persistent(false)
+    .bind(copy)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sitting_captions (sitting_id, segments) VALUES ($1, '[]'::jsonb)")
+        .persistent(false)
+        .bind(copy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sitting_section_timestamps (sitting_id, section_type, start_ms)
+         VALUES ($1, 'PRAYERS', 0)",
+    )
+    .persistent(false)
+    .bind(copy)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let date = NaiveDate::from_ymd_opt(1999, 12, 1).unwrap();
+    let plan = SessionRepairPlan {
+        relabels: vec![SessionRelabel {
+            id: survivor,
+            house: "Senate".to_owned(),
+            date,
+            from: "Afternoon Sitting".to_owned(),
+            to: "Morning Sitting".to_owned(),
+        }],
+        folds: vec![SessionFold {
+            house: "Senate".to_owned(),
+            date,
+            session_type: "Morning Sitting".to_owned(),
+            survivor,
+            duplicates: vec![copy],
+        }],
+        ..Default::default()
+    };
+    store.apply_session_repairs(&plan).await.unwrap();
+
+    let (session, raw_session, video): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT session_type, raw_json->>'session_type', youtube_url FROM sittings WHERE id = $1",
+    )
+    .persistent(false)
+    .bind(survivor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(session, "Morning Sitting");
+    assert_eq!(raw_session, "Morning Sitting");
+    assert_eq!(video.as_deref(), Some("https://www.youtube.com/watch?v=x"));
+    let (copies, sources, captions, timestamps): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sittings WHERE id = $2),
+                (SELECT count(*) FROM sitting_sources WHERE sitting_id = $1),
+                (SELECT count(*) FROM sitting_captions WHERE sitting_id = $1),
+                (SELECT count(*) FROM sitting_section_timestamps WHERE sitting_id = $1)",
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(copy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((copies, sources, captions, timestamps), (0, 2, 1, 1));
+
+    sqlx::query("DELETE FROM sittings WHERE id = $1")
+        .persistent(false)
+        .bind(survivor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock(734821950)")
+        .execute(&mut *test_lock)
+        .await
+        .unwrap();
+}

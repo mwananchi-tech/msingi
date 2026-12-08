@@ -172,16 +172,26 @@ pub async fn extract_text(pdf: Vec<u8>) -> Result<String, PdfError> {
     Ok(text)
 }
 
+/// The session a sitting that started at `time` belongs to: before noon is
+/// the morning sitting, before 5 p.m. the afternoon, later the evening.
+///
+/// A transcript's start time is the most reliable session label there is.
+/// mzalendo titles the National Assembly's 9.30 a.m. Wednesday and Thursday
+/// sittings "Afternoon Sitting", and Parliament's file names leave the
+/// session out as often as not (#202).
+pub fn session_from_start_time(time: NaiveTime) -> &'static str {
+    match time.hour() {
+        0..12 => "Morning Sitting",
+        12..17 => "Afternoon Sitting",
+        _ => "Evening Sitting",
+    }
+}
+
 pub fn parse_sitting(text: &str, pdf_url: &str) -> Result<HansardSitting, PdfError> {
     let house = parse_house(text)?;
     let (date, day_of_week) = parse_date(text)?;
     let time = parse_time(text)?;
-    let session_type = match time.map(|value| value.hour()) {
-        Some(hour) if hour < 12 => "Morning Sitting",
-        Some(_) => "Afternoon Sitting",
-        None => "Sitting",
-    }
-    .to_owned();
+    let session_type = time.map_or("Sitting", session_from_start_time).to_owned();
     let sections = parse_sections(&extract_blocks(text));
 
     validate_sections(&sections)?;

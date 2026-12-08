@@ -149,7 +149,10 @@ impl CurrentScraper {
                 ))
                 .into());
             }
-            if !identity.session_type.is_empty() {
+            // The PDF's start time decides the session; mzalendo's title
+            // only fills in when the PDF gives none. mzalendo titles the
+            // National Assembly's 9.30 a.m. sittings "Afternoon" (#202).
+            if sitting.time.is_none() && !identity.session_type.is_empty() {
                 sitting.session_type = identity.session_type;
             }
             sitting.summary = identity.summary;
