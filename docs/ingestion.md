@@ -103,6 +103,13 @@ A sitting's session (morning, afternoon or evening) comes from its transcript's 
 
 The command is idempotent. Run it with `--dry-run` first: folding deletes rows.
 
+`parliament-sources --fold-copies` deals with copies that don't open alike. mzalendo sometimes splits one sitting across several PDFs, or re-uploads it, and those copies leave Parliament's PDF for that sitting `ambiguous` ("2 sittings fit"). With the flag, the copies are folded into one sitting and the PDF is attached to it (match `folded_copies`), when both of these hold:
+
+- Parliament lists only that PDF for the House, day and session. A PDF whose file name gives no session counts as possibly that session.
+- Every copy's transcript says it met in that session. A label alone is not enough: before `fix-sessions` relabels them, mzalendo's 9.30 a.m. sittings are still labelled "Afternoon".
+
+The scheduled runs don't pass the flag. Run `fix-sessions` first, then `parliament-sources --fold-copies --dry-run`, then `parliament-transcripts` for the sittings that now have Parliament's PDF.
+
 ### Re-extracting stored sittings (`reextract`)
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.
