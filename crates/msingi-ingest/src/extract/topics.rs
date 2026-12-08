@@ -32,6 +32,8 @@ static TOPIC_SECTION_TYPES: &[&str] = &[
     "COMMUNICATION FROM THE CHAIR",
     "COMMUNICATIONS FROM THE CHAIR",
     "ADJOURNMENT",
+    // A joint sitting's address by the President.
+    "PRESIDENTIAL ADDRESS",
 ];
 
 /// A non-bill discussion topic extracted from a sitting (question, statement, motion, etc.).
@@ -204,5 +206,44 @@ mod tests {
             titles,
             vec!["Proposal To Amend The Consumer Protection Act"]
         );
+    }
+
+    #[test]
+    fn the_presidents_address_is_a_topic() {
+        let sitting = HansardSitting {
+            house: msingi::House::Joint,
+            date: chrono::NaiveDate::from_ymd_opt(2023, 11, 9).unwrap(),
+            url: "https://example.test/joint".into(),
+            session_type: "Afternoon Sitting".into(),
+            sections: vec![msingi::HansardSection {
+                section_type: "PRESIDENTIAL ADDRESS".into(),
+                subsections: vec![msingi::HansardSubsection {
+                    title: "ANNUAL PRESIDENTIAL ADDRESS TO PARLIAMENT".into(),
+                    contributions: vec![msingi::Contribution {
+                        speaker_name: "His Excellency the President (Hon. (Dr) William Ruto)"
+                            .into(),
+                        speaker_role: None,
+                        speaker_url: None,
+                        content: "Thank you very much, Hon. Members.".into(),
+                        procedural_notes: vec![],
+                    }],
+                }],
+                contributions: vec![],
+            }],
+            source: msingi::DataSource::Parliament,
+            day_of_week: None,
+            start_time: None,
+            end_time: None,
+            parliament_number: None,
+            session_number: None,
+            speaker_in_chair: None,
+            summary: None,
+            sentiment: None,
+            pdf_url: None,
+        };
+
+        let topics = extract_topics(&sitting);
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].title, "Annual Presidential Address To Parliament");
     }
 }
