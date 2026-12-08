@@ -275,6 +275,11 @@ pub enum VideoTitle {
 /// first date in it, in either order ("NOVEMBER 05, 2026", "3rd NOVEMBER
 /// 2026", "Wednesday 18th February 2026"). Weekdays and sessions are left
 /// out: the channel's titles drop them as often as not.
+///
+/// A joint sitting's video is titled for the occasion as often as for a
+/// House: "JOINT SITTING OF THE PARLIAMENT OF KENYA", "STATE OF THE NATION
+/// ADDRESS", or a House's proceedings with "JOINT SITTING" added. Its date
+/// alone confirms it, whichever House the title names, if any.
 pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoTitle {
     static MONTH_DAY_YEAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -290,12 +295,15 @@ pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoT
     });
     let upper = title.to_uppercase();
     let named_house = if upper.contains("NATIONAL ASSEMBLY") {
-        House::NationalAssembly
+        Some(House::NationalAssembly)
     } else if upper.contains("SENATE") {
-        House::Senate
+        Some(House::Senate)
     } else {
-        return VideoTitle::Unclear;
+        None
     };
+    if named_house.is_none() && house != House::Joint {
+        return VideoTitle::Unclear;
+    }
     let month_day = MONTH_DAY_YEAR.captures(title).and_then(|c| {
         let at = c.get(0)?.start();
         let date =
@@ -311,7 +319,8 @@ pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoT
     let Some((_, named_date)) = [month_day, day_month].into_iter().flatten().min() else {
         return VideoTitle::Unclear;
     };
-    if named_house == house && named_date == date {
+    let house_matches = house == House::Joint || named_house == Some(house);
+    if house_matches && named_date == date {
         VideoTitle::Names
     } else {
         VideoTitle::NamesAnother
@@ -1051,6 +1060,63 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    #[test]
+    fn a_joint_sittings_video_is_confirmed_by_its_date() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        // The titles Parliament's channel gave the 13th Parliament's joint
+        // sittings, each linked from the listing row of its Hansard.
+        for (title, date) in [
+            (
+                "JOINT SITTING OF THE PARLIAMENT OF KENYA , THURSDAY, SEPTEMBER 29, 2022 AT 2.30PM",
+                day(2022, 9, 29),
+            ),
+            (
+                "NATIONAL ASSEMBLY PROCEEDINGS, THURSDAY 9TH NOVEMBER 2023, JOINT SITTING OF PARLIAMENT",
+                day(2023, 11, 9),
+            ),
+            (
+                "\u{1d412}\u{1d413}\u{1d400}\u{1d413}\u{1d404} OF THE NATION ADDRESS 2024 | THURSDAY, 21ST NOVEMBER, 2024",
+                day(2024, 11, 21),
+            ),
+            (
+                "STATE OF THE NATION ADDRESS 20TH NOVEMBER, 2025",
+                day(2025, 11, 20),
+            ),
+        ] {
+            assert_eq!(
+                title_names_sitting(title, House::Joint, date),
+                VideoTitle::Names,
+                "{title}"
+            );
+        }
+        // Another day's video is still caught.
+        assert_eq!(
+            title_names_sitting(
+                "STATE OF THE NATION ADDRESS 20TH NOVEMBER, 2025",
+                House::Joint,
+                day(2024, 11, 21)
+            ),
+            VideoTitle::NamesAnother
+        );
+        assert_eq!(
+            title_names_sitting(
+                "State of the Nation highlights",
+                House::Joint,
+                day(2025, 11, 20)
+            ),
+            VideoTitle::Unclear
+        );
+        // A House's own sitting still needs its House named.
+        assert_eq!(
+            title_names_sitting(
+                "STATE OF THE NATION ADDRESS 20TH NOVEMBER, 2025",
+                House::NationalAssembly,
+                day(2025, 11, 20)
+            ),
+            VideoTitle::Unclear
+        );
     }
 
     #[test]
