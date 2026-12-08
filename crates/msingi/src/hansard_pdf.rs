@@ -303,7 +303,7 @@ fn running_header_date(text: &str) -> Option<NaiveDate> {
         }
     }
     let mut ranked: Vec<(NaiveDate, usize)> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     match ranked.as_slice() {
         [] => None,
         [(date, _)] => Some(*date),
