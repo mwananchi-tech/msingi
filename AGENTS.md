@@ -112,6 +112,23 @@ Ingestion and enrichment flows are documented in depth in [docs/ingestion.md](do
 - Before schema or ingestion work against real data, follow the backup/migration runbook in [crates/msingi-ingest/README.md](crates/msingi-ingest/README.md#canonical-data-migration-runbook) — verified `pg_dump`, ordered additive migrations, bounded dry-run first, verification SQL before/after.
 - Local DB: `docker compose -f ../bunge-hub/compose.yml up -d --wait postgres`, then `postgres://msingi:msingi@localhost:5432/msingi`.
 
+## Use a git worktree for each task
+
+Coding agents (and people running several things at once) should work in a [git worktree](https://git-scm.com/docs/git-worktree), not in the main checkout. Give each task its own worktree and branch:
+
+```bash
+git fetch origin
+git worktree add ../msingi-<topic> -b <type>/<topic> origin/main   # e.g. ../msingi-pdf-lists, fix/pdf-lists
+cd ../msingi-<topic>
+# … work, make check, push, open the PR …
+cd ../msingi && git worktree remove ../msingi-<topic>
+```
+
+- **Why.** Two agents in one checkout switch branches under each other, mix up uncommitted changes, and rebuild `target/` while a long pipeline run is using its binary. A worktree keeps each task's branch, files and build apart. The main checkout stays on `main` for prod runs.
+- **Put worktrees next to the main checkouts**, in the same parent folder as `msingi` and `bunge-hub`, so relative paths still work: `../bunge-hub/compose.yml` for the local database and `make sync-types`.
+- **Each worktree has its own `target/`**, so the first build there takes a while. Don't point several worktrees at one `CARGO_TARGET_DIR` while they build at the same time; they wait on each other's lock.
+- **Clean up** with `git worktree remove` once the PR is merged, and `git worktree prune` for any left behind.
+
 ## Commits, PRs, CI
 
 - **Contribution workflow is in [CONTRIBUTING.md](CONTRIBUTING.md); AI use follows [AI_POLICY.md](AI_POLICY.md)**: a person owns every change, no AI `Co-authored-by` lines (CI rejects them), and destructive or shared actions need a maintainer's explicit approval each time.

@@ -31,7 +31,7 @@ Then see the [ingest README](crates/msingi-ingest/README.md) and the `Makefile` 
 
 ## Making a change
 
-1. Branch from `main` with a short descriptive name (`fix/…`, `feat/…`, `docs/…`).
+1. Branch from `main` with a short descriptive name (`fix/…`, `feat/…`, `docs/…`). Coding agents should do this in a git worktree of their own, next to the main checkout; see [Use a git worktree for each task](AGENTS.md#use-a-git-worktree-for-each-task).
 2. Keep the change focused. One concern per PR is easier to review and to revert.
 3. Add or extend tests in kind:
    - parser changes get a saved page in `crates/msingi/fixtures/` (a plain text file, with no `.html` extension) and a test against it, never a live request;
