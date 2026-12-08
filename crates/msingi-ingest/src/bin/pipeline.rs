@@ -329,6 +329,12 @@ struct ParliamentSourcesCmd {
     /// Write the full report as JSON to this file
     #[arg(long)]
     report: Option<std::path::PathBuf>,
+
+    /// When several held sittings fit a PDF and Parliament lists only that
+    /// PDF for their House, day and session, fold them into one and attach
+    /// it. Deletes the copies: dry-run first. Off on the scheduled runs.
+    #[arg(long)]
+    fold_copies: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -370,38 +376,45 @@ impl ParliamentSourcesCmd {
                 process::exit(1);
             });
 
-        let report =
-            match attach_parliament_pdfs(scraper, store, &self.parliament, &houses, self.dry_run)
-                .await
-            {
-                Ok(report) => report,
-                Err(error) => {
-                    log::error!("parliament-sources failed: {error}");
-                    let completion = IngestionRunCompletion {
-                        status: IngestionRunStatus::Failed,
-                        discovered: 0,
-                        processed: 0,
-                        succeeded: 0,
-                        skipped: 0,
-                        failed: 0,
-                        error_message: Some(error.to_string()),
-                        error_metadata: serde_json::json!({}),
-                    };
-                    if let Err(e) = store.finish_ingestion_run(run_id, &completion).await {
-                        log::error!("parliament-sources: could not finish the run: {e}");
-                    }
-                    process::exit(1);
+        let report = match attach_parliament_pdfs(
+            scraper,
+            store,
+            &self.parliament,
+            &houses,
+            self.dry_run,
+            self.fold_copies,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(error) => {
+                log::error!("parliament-sources failed: {error}");
+                let completion = IngestionRunCompletion {
+                    status: IngestionRunStatus::Failed,
+                    discovered: 0,
+                    processed: 0,
+                    succeeded: 0,
+                    skipped: 0,
+                    failed: 0,
+                    error_message: Some(error.to_string()),
+                    error_metadata: serde_json::json!({}),
+                };
+                if let Err(e) = store.finish_ingestion_run(run_id, &completion).await {
+                    log::error!("parliament-sources: could not finish the run: {e}");
                 }
-            };
+                process::exit(1);
+            }
+        };
 
         log::info!(
-            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} session conflicts, {} cover errors, {} write errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed, {} write errors",
+            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} folded, {} session conflicts, {} cover errors, {} write errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed, {} write errors",
             report.listed,
             report.attached_total(),
             report.attached,
             report.already_attached,
             report.unmatched.len(),
             report.ambiguous.len(),
+            report.folded.len(),
             report.session_conflicts.len(),
             report.cover_errors.len(),
             report.store_errors.len(),

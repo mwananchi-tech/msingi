@@ -5,7 +5,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use msingi::{CommitteeDetail, HansardSitting, House, KenyaLawBill};
 
 use crate::{
@@ -222,11 +222,12 @@ pub struct JointSittingMerge {
 /// id, house, date, session_type, start_time, from_parliament, size
 type HeldSessionRow = (Uuid, String, NaiveDate, String, Option<String>, bool, i64);
 
-/// id, house, date, session_type, pdf_url, youtube_url
+/// id, house, date, session_type, pdf_url, youtube_url, start_time
 type HeldSittingRow = (
     Uuid,
     String,
     NaiveDate,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -604,6 +605,15 @@ impl PostgresStore {
     /// sources, so their URLs still resolve to it, and any video or captions
     /// it lacks; it is labelled joint; and the other rows are deleted with
     /// their derived rows, which only repeat the survivor's.
+    /// Fold `duplicates` into `survivor` in one transaction: see
+    /// [`fold_sittings`]. The copies are deleted.
+    pub async fn fold_sittings_into(&self, survivor: Uuid, duplicates: &[Uuid]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        fold_sittings(&mut tx, survivor, duplicates).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn merge_joint_sittings(&self, dry_run: bool) -> Result<Vec<JointSittingMerge>> {
         let days: Vec<(NaiveDate, Vec<Uuid>)> = sqlx::query_as(
             r#"
@@ -687,7 +697,7 @@ impl PostgresStore {
                         date,
                         session_type,
                         start_time: start
-                            .and_then(|t| chrono::NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
+                            .and_then(|t| NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
                         from_parliament,
                         size,
                         opening: None,
@@ -862,7 +872,7 @@ impl PostgresStore {
             r#"
             SELECT id, house, date,
                    COALESCE(NULLIF(raw_json->>'session_type', ''), session_type),
-                   pdf_url, youtube_url
+                   pdf_url, youtube_url, raw_json->>'start_time'
             FROM sittings
             WHERE parliament = $1
             ORDER BY date, id
@@ -874,22 +884,26 @@ impl PostgresStore {
         .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, house, date, session_type, pdf_url, youtube_url)| {
-                let house = match house.as_str() {
-                    "National Assembly" => House::NationalAssembly,
-                    "Senate" => House::Senate,
-                    "Joint Sitting" => House::Joint,
-                    _ => return None,
-                };
-                Some(HeldSitting {
-                    id,
-                    house,
-                    date,
-                    session_type: known_session(session_type.as_deref()),
-                    pdf_url,
-                    youtube_url,
-                })
-            })
+            .filter_map(
+                |(id, house, date, session_type, pdf_url, youtube_url, start)| {
+                    let house = match house.as_str() {
+                        "National Assembly" => House::NationalAssembly,
+                        "Senate" => House::Senate,
+                        "Joint Sitting" => House::Joint,
+                        _ => return None,
+                    };
+                    Some(HeldSitting {
+                        id,
+                        house,
+                        date,
+                        session_type: known_session(session_type.as_deref()),
+                        pdf_url,
+                        youtube_url,
+                        start_time: start
+                            .and_then(|t| NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
+                    })
+                },
+            )
             .collect())
     }
 

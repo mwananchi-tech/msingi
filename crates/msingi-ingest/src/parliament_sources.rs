@@ -43,6 +43,8 @@ pub struct HeldSitting {
     pub session_type: Option<String>,
     pub pdf_url: Option<String>,
     pub youtube_url: Option<String>,
+    /// When the transcript says the House met, if it says.
+    pub start_time: Option<NaiveTime>,
 }
 
 /// What the session of a listed PDF is known from.
@@ -64,6 +66,10 @@ pub enum MatchBasis {
     CoverSession,
     /// The only sitting held that day, with no session to contradict it.
     OnlySitting,
+    /// Several held sittings had the PDF's session, and Parliament lists
+    /// only this PDF for it: they were copies or fragments of one sitting,
+    /// folded into one before attaching (`--fold-copies`, #202).
+    FoldedCopies,
 }
 
 impl MatchBasis {
@@ -73,6 +79,7 @@ impl MatchBasis {
             Self::FileNameSession => "file_name_session",
             Self::CoverSession => "cover_session",
             Self::OnlySitting => "only_sitting",
+            Self::FoldedCopies => "folded_copies",
         }
     }
 }
@@ -175,6 +182,37 @@ pub fn match_listing(
             sitting_ids: same_session,
         },
     }
+}
+
+/// Whether `listing` is the only PDF Parliament lists for its House and day
+/// with `session`, counting PDFs whose file name gives no session as
+/// possibly that session. Only then are several held sittings with that
+/// session copies of the one sitting it records: a day with a special
+/// sitting lists two PDFs.
+fn sole_listing(
+    listings: &[ParliamentHansardListing],
+    listing: &ParliamentHansardListing,
+    session: &str,
+) -> bool {
+    listings
+        .iter()
+        .filter(|other| other.house == listing.house && other.date == listing.date)
+        .filter(|other| other.session_type.as_deref().is_none_or(|s| s == session))
+        .count()
+        == 1
+}
+
+/// Whether every one of `copies` says it met in `session`. A label alone is
+/// not enough: mzalendo labels the National Assembly's 9.30 a.m. sittings
+/// "Afternoon Sitting", and folding on that label would fold the morning
+/// into the afternoon. A sitting with no start time, or one too early to be
+/// real, keeps the group apart.
+fn all_met_in(copies: &[&HeldSitting], session: &str) -> bool {
+    copies.iter().all(|copy| {
+        copy.start_time.is_some_and(|time| {
+            time >= crate::sessions::EARLIEST_SITTING && session_from_start_time(time) == session
+        })
+    })
 }
 
 /// The session a sitting that met at `time` is filed under.
@@ -418,6 +456,9 @@ pub struct ParliamentSourcesReport {
     pub already_attached: u64,
     pub unmatched: Vec<ReportRow>,
     pub ambiguous: Vec<ReportRow>,
+    /// Ambiguous PDFs whose sittings were folded into one and the PDF
+    /// attached to it (`--fold-copies`). A dry run lists them unfolded.
+    pub folded: Vec<ReportRow>,
     pub session_conflicts: Vec<ReportRow>,
     pub cover_errors: Vec<ReportRow>,
     /// PDFs that matched a sitting but could not be attached because the
@@ -507,6 +548,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
     parliament: &str,
     houses: &[House],
     dry_run: bool,
+    fold_copies: bool,
 ) -> Result<ParliamentSourcesReport> {
     let held = store.held_sittings(parliament).await?;
     let mut attached_before = store.parliament_pdf_sittings().await?;
@@ -554,6 +596,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
         listings.iter().map(|l| (l.house, l.date)).collect();
 
     let mut covers_read = 0u32;
+    let mut folded_away: HashSet<Uuid> = HashSet::new();
     for listing in &listings {
         let identity = SittingSourceIdentity::parliament_pdf(&listing.pdf_url);
         if let Some(&sitting_id) = identity
@@ -587,7 +630,9 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
             let mut found: Vec<&HeldSitting> = Vec::new();
             for house in houses {
                 for sitting in by_day.get(&(*house, date)).into_iter().flatten() {
-                    if !found.iter().any(|seen| seen.id == sitting.id) {
+                    if !folded_away.contains(&sitting.id)
+                        && !found.iter().any(|seen| seen.id == sitting.id)
+                    {
                         found.push(sitting);
                     }
                 }
@@ -600,6 +645,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
             .map(|s| (s, SessionSource::FileName));
         let mut outcome =
             match_listing(&listing.pdf_url, session, &day(listing.house, listing.date));
+        let mut matched_session = listing.session_type.clone();
         let mut cover_date = None;
         // A file name's session that no held sitting has may be the file
         // name's mistake: the first page says when the House really met.
@@ -629,6 +675,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                 cover_date = Some(cover.date);
             }
             let session = cover.start_time.map(session_from_start_time);
+            matched_session = session.map(str::to_owned);
             if file_name_conflict && session.is_none() {
                 // Nothing new to go on; keep the conflict.
             } else {
@@ -643,6 +690,56 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                     other => other,
                 };
             }
+        }
+
+        if fold_copies
+            && let MatchOutcome::Ambiguous { sitting_ids } = &outcome
+            && let Some(session) = matched_session.as_deref()
+            && sole_listing(&listings, listing, session)
+            && let copies = day(listing.house, listing.date)
+                .into_iter()
+                .filter(|s| sitting_ids.contains(&s.id))
+                .collect::<Vec<_>>()
+            && all_met_in(&copies, session)
+        {
+            let mut copies = copies;
+            // Keep the copy with a video: its captions and timestamps are
+            // tied to its sections. The transcript is Parliament's either way.
+            copies.sort_by_key(|s| (s.youtube_url.is_none(), s.id));
+            let survivor = copies[0].id;
+            let duplicates: Vec<Uuid> = copies[1..].iter().map(|s| s.id).collect();
+            let row = ReportRow::new(listing).with_detail(format!(
+                "{survivor} keeps, folds in {}",
+                duplicates
+                    .iter()
+                    .map(Uuid::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if dry_run {
+                report.folded.push(row);
+                report.ambiguous.push(
+                    ReportRow::new(listing)
+                        .with_detail(format!("{} sittings fit", sitting_ids.len())),
+                );
+                continue;
+            }
+            if let Err(error) = store.fold_sittings_into(survivor, &duplicates).await {
+                log::warn!(
+                    "parliament-sources: could not fold the copies for {}: {error}",
+                    listing.file_name
+                );
+                report
+                    .store_errors
+                    .push(ReportRow::new(listing).with_detail(error.to_string()));
+                continue;
+            }
+            folded_away.extend(duplicates.iter().copied());
+            report.folded.push(row);
+            outcome = MatchOutcome::Matched {
+                sitting_id: survivor,
+                basis: MatchBasis::FoldedCopies,
+            };
         }
 
         match outcome {
@@ -837,6 +934,7 @@ mod tests {
             session_type: session.map(str::to_owned),
             pdf_url: None,
             youtube_url: None,
+            start_time: None,
         }
     }
 
@@ -924,6 +1022,64 @@ mod tests {
                 held: vec![Some("Afternoon Sitting".to_owned())],
             }
         );
+    }
+
+    fn listed(
+        house: House,
+        day: u32,
+        session: Option<&str>,
+        name: &str,
+    ) -> ParliamentHansardListing {
+        ParliamentHansardListing {
+            house,
+            parliament: "13th-parliament".to_owned(),
+            date: NaiveDate::from_ymd_opt(2025, 6, day).unwrap(),
+            session_type: session.map(str::to_owned),
+            pdf_url: format!("https://parliament.go.ke/{name}.pdf"),
+            file_name: name.to_owned(),
+            youtube_url: None,
+        }
+    }
+
+    #[test]
+    fn copies_fold_only_under_the_days_sole_pdf_for_their_session() {
+        const PM: &str = "Afternoon Sitting";
+        let listings = [
+            listed(
+                House::NationalAssembly,
+                18,
+                Some("Morning Sitting"),
+                "18 June (A)",
+            ),
+            listed(House::NationalAssembly, 18, Some(PM), "18 June (P)"),
+            // The Senate listed the same 2.30 p.m. sitting twice.
+            listed(House::Senate, 11, None, "Wednesday 11th June at 2.30 p.m."),
+            listed(
+                House::Senate,
+                11,
+                None,
+                "Senate Meeting - Wednesday 11th June at 2.30 p.m.",
+            ),
+        ];
+        // Another session's PDF that day does not count against it.
+        assert!(sole_listing(&listings, &listings[1], PM));
+        // Two PDFs that may both be the afternoon: nothing is folded.
+        assert!(!sole_listing(&listings, &listings[2], PM));
+    }
+
+    #[test]
+    fn copies_fold_only_when_each_says_it_met_in_the_session() {
+        const PM: &str = "Afternoon Sitting";
+        let met = |n, h, m| HeldSitting {
+            start_time: NaiveTime::from_hms_opt(h, m, 0),
+            ..sitting(n, Some(PM))
+        };
+        assert!(all_met_in(&[&met(1, 14, 30), &met(2, 14, 30)], PM));
+        // A 9.30 a.m. sitting labelled "Afternoon" by mzalendo.
+        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 9, 30)], PM));
+        // A misread start, or none at all.
+        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 7, 50)], PM));
+        assert!(!all_met_in(&[&met(1, 14, 30), &sitting(2, Some(PM))], PM));
     }
 
     #[test]
