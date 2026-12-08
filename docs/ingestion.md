@@ -32,6 +32,25 @@ Parliament's listings are paged Drupal tables, one per House, filtered by `field
 
 Parliament also keeps every Hansard in two DSpace 7 repositories, `hansardna.parliament.go.ke` (National Assembly, 1995 onward, 7th to 13th Parliament) and `hansardsn.parliament.go.ke` (Senate, 2013 onward). `ParliamentScraper::fetch_repository_hansards` pages through a House's repository oldest first, forty reports a request (halved down to five when the server is slow) with each report's PDF and collection embedded, a second apart (#135). The sitting date is the record's `dc.date.issued` unless it contradicts the weekday in the title, in which case the title's date is used. The session comes from the title, and the parliament from the record's collection ("7th Parliament"), or from the sitting date for the special collections such as state openings. Reports come back as the same `ParliamentHansardListing` the listing scraper returns, so they can be matched the same way. Nothing reads them into sittings yet.
 
+### mzalendo's Hansard is incomplete and sometimes wrong
+
+mzalendo re-hosts Parliament's Hansard PDFs, but its copy has gaps and errors. Don't treat it as a complete or reliable record. That is why Parliament's own listing is the main source, and mzalendo is only the fallback. A check of the 13th Parliament's sittings against Parliament's listing in December 2026 (#202) found:
+
+- **Sittings missing entirely.** 23 sittings Parliament lists were not on mzalendo:
+  - 13 days that had no copy at all, such as Senate 2022-10-06 and 2024-07-04, and NA 2026-05-26, 2026-05-28, 2026-06-02 and 2026-06-16;
+  - 10 days where only one of the day's two sittings was there.
+- **The same sitting uploaded twice under two titles.** On days with a morning and an afternoon sitting, both documents sometimes hold the same transcript. The real second sitting is then missing. This happened on 10 days, such as NA 2025-01-16, where both "morning" and "afternoon" are the 9.30 a.m. sitting, and NA 2023-10-11, where both are the afternoon.
+- **Wrong session in the title.** mzalendo titles the National Assembly's 9.30 a.m. Wednesday and Thursday sittings "Afternoon Sitting". 23 held sittings carried the wrong label.
+- **A sitting split across several documents, or re-uploaded under a new file name** (a random suffix such as `_TsKrmYg`), so one sitting appears as two or more.
+- **A sitting filed under the wrong day.** Document 2194, titled 1 August 2024, is the Senate's 31 July afternoon sitting.
+
+How the pipeline copes:
+- A sitting's session comes from the start time in its own transcript, not from mzalendo's title (`fix-sessions` repairs held rows).
+- Copies are folded only when they open with the same speeches, or when Parliament lists one PDF for them, every copy's start time agrees, and each records the listing's date (`parliament-sources --fold-copies`).
+- Sittings Parliament lists and we lack are added from its PDFs (`parliament-transcripts --add-missing`), including a session we don't hold on a day we do.
+
+Parliament's listing has errors of its own too. Some PDFs record a different day from the one they are listed under. Those are refused on validation and reported, never guessed.
+
 ### Attaching Parliament's PDFs (`parliament-sources`)
 
 `msingi-pipeline parliament-sources --parliament 13th-parliament [--house na|senate] [--dry-run] [--report out.json]` crawls both Houses' listings and records each PDF as a `sitting_sources` row under `parliament-go-ke` on the sitting it records. The row's external key is the file's path, so `http://`, `www.` and re-crawls resolve to the same row, and a PDF once attached never moves to another sitting. It never creates a sitting: a PDF for a day we hold no sitting is reported, and taking transcripts from these PDFs is #132.
