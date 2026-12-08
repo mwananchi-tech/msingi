@@ -31,6 +31,15 @@ static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid PDF date regex")
 });
+/// The running header on every transcript page: "June 7, 2023 NATIONAL
+/// ASSEMBLY DEBATES" (Senate style) or "7th June 2023 NATIONAL ASSEMBLY
+/// DEBATES" (National Assembly style).
+static RUNNING_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s*(\d{4})|(\d{1,2})\s*(?:st|nd|rd|th)?\s+(January|February|March|April|May|June|July|August|September|October|November|December),?\s*(\d{4}))\s+(?:NATIONAL\s+ASSEMBLY|SENATE|PARLIAMENT)\s+DEBATES",
+    )
+    .expect("valid running header regex")
+});
 static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:The (?:House|Senate)|Parliament) met (?:at|in)(?:[^\n\d]{0,120}\bat)?\s+(\d{1,2})[.:](\d{2})\s*([ap])\.?m\.?",
@@ -258,6 +267,9 @@ fn parse_house(text: &str) -> Result<House, PdfError> {
 /// then parses. If no candidate validates, the first candidate's error is
 /// reported, so single-candidate behaviour is unchanged.
 fn parse_date(text: &str) -> Result<(NaiveDate, String), PdfError> {
+    if let Some(date) = running_header_date(text) {
+        return Ok((date, weekday_name(date).to_owned()));
+    }
     let mut first_invalid = None;
     for captures in DATE_RE.captures_iter(text) {
         match date_from_captures(&captures) {
@@ -266,6 +278,50 @@ fn parse_date(text: &str) -> Result<(NaiveDate, String), PdfError> {
         }
     }
     Err(first_invalid.unwrap_or(PdfError::MissingField("date")))
+}
+
+/// The date the running page headers carry, when they agree on one.
+///
+/// Parliament builds each Hansard PDF from the last one, and its cover is
+/// where a stale date survives: the National Assembly's "7th June 2023 (P)"
+/// is cover-dated "Tuesday, 7th June 2023" (a Wednesday) and the Senate's
+/// "Thursday, 14th March, 2024 (1)" is cover-dated 29 February. The header
+/// on every page is right in every such PDF seen so far, so the commonest
+/// header date wins. A tie between two dates is not trusted.
+fn running_header_date(text: &str) -> Option<NaiveDate> {
+    let mut counts: std::collections::HashMap<NaiveDate, usize> = std::collections::HashMap::new();
+    for captures in RUNNING_HEADER_RE.captures_iter(text) {
+        let (month, day, year) = match captures.get(1) {
+            Some(month) => (month.as_str(), &captures[2], &captures[3]),
+            None => (&captures[5], &captures[4], &captures[6]),
+        };
+        let date = crate::dates::month_number(month).and_then(|month| {
+            NaiveDate::from_ymd_opt(year.parse().ok()?, month, day.parse().ok()?)
+        });
+        if let Some(date) = date {
+            *counts.entry(date).or_default() += 1;
+        }
+    }
+    let mut ranked: Vec<(NaiveDate, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    match ranked.as_slice() {
+        [] => None,
+        [(date, _)] => Some(*date),
+        [(date, top), (_, next), ..] => (top > next).then_some(*date),
+    }
+}
+
+fn weekday_name(date: NaiveDate) -> &'static str {
+    use chrono::Datelike;
+    match date.weekday() {
+        chrono::Weekday::Mon => "Monday",
+        chrono::Weekday::Tue => "Tuesday",
+        chrono::Weekday::Wed => "Wednesday",
+        chrono::Weekday::Thu => "Thursday",
+        chrono::Weekday::Fri => "Friday",
+        chrono::Weekday::Sat => "Saturday",
+        chrono::Weekday::Sun => "Sunday",
+    }
 }
 
 fn date_from_captures(captures: &regex::Captures<'_>) -> Result<(NaiveDate, String), PdfError> {
@@ -1226,6 +1282,32 @@ Petition.
         let (date, day_of_week) = parse_date(text).unwrap();
         assert_eq!(date.to_string(), "2026-08-05");
         assert_eq!(day_of_week, "Wednesday");
+    }
+
+    #[test]
+    fn the_running_header_date_beats_a_stale_cover() {
+        // Parliament's "Thursday, 14th March, 2024 at 2.30 p.m. (1)" Senate
+        // PDF: the cover kept the 29 February template's date, the pages say
+        // 14 March, and the transcript is 14 March's.
+        let text = "THE SENATE\nTHE HANSARD\nThursday, 29th February, 2024\n\
+                    The House met at 2.30 p.m.\n\u{c}\
+                    March 14, 2024 SENATE DEBATES 2\nbody\n\u{c}\
+                    March 14, 2024 SENATE DEBATES 3\nbody\n\u{c}\
+                    March 14, 2024 SENATE DEBATES 4\nnext sitting on Thursday, 21st March, 2024";
+        let (date, day_of_week) = parse_date(text).unwrap();
+        assert_eq!(date.to_string(), "2024-03-14");
+        assert_eq!(day_of_week, "Thursday");
+        // The National Assembly's header puts the day first.
+        let text = "Tuesday, 7th June 2023\n7th June 2023 NATIONAL ASSEMBLY DEBATES 2\n\
+                    7th June 2023 NATIONAL ASSEMBLY DEBATES 3";
+        assert_eq!(parse_date(text).unwrap().0.to_string(), "2023-06-07");
+    }
+
+    #[test]
+    fn headers_that_disagree_evenly_fall_back_to_the_cover() {
+        let text = "Wednesday, 5th August 2026\n\
+                    August 5, 2026 SENATE DEBATES 2\nAugust 6, 2026 SENATE DEBATES 3";
+        assert_eq!(parse_date(text).unwrap().0.to_string(), "2026-08-05");
     }
 
     #[test]
