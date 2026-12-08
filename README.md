@@ -10,7 +10,7 @@ It started as a scraper for [mzalendo.com](https://mzalendo.com) (the old name, 
 
 | Source | What msingi takes from it |
 |---|---|
-| [mzalendo.com](https://mzalendo.com) | Hansard listings (2013-03-28 onwards) and the fallback transcript where Parliament has none, speakers' profile links, member lists and profiles, the bill tracker |
+| [mzalendo.com](https://mzalendo.com) | Hansard listings (2013-03-28 onwards) and the fallback transcript where Parliament has none (its copy has gaps and errors; see [docs/ingestion.md](docs/ingestion.md#mzalendos-hansard-is-incomplete-and-sometimes-wrong)), speakers' profile links, member lists and profiles, the bill tracker |
 | [info.mzalendo.com](https://info.mzalendo.com) | Archived Hansard transcripts (before 2013-03-28), parsed from HTML |
 | [parliament.go.ke](https://www.parliament.go.ke) / senate.go.ke | Each House's Hansard listing and PDFs, the main transcript source: PDFs are attached to held sittings (`parliament-sources`), become their transcripts (`parliament-transcripts`), and add sittings mzalendo lacks (`--add-missing`). Also the DSpace Hansard repositories (since 1995), each committee's members and reports (`committees`), and the parliamentary document for each bill |
 | [kenyalaw.org](https://kenyalaw.org/bills/) | Every bill both Houses have printed since 2013, linked to ours or added (`kenya-law-bills`) |
