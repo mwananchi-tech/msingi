@@ -192,8 +192,11 @@ fn bill_from_title(title: &str) -> Option<(String, Option<String>, Option<i32>)>
 fn bill_name_from_title(title: &str) -> Option<String> {
     let upper = title.trim().to_uppercase();
 
-    // Must end with BILL or ACT
-    if !upper.ends_with("BILL") && !upper.ends_with(" ACT") {
+    // A bill's heading ends with "BILL". One ending in "ACT" is a motion,
+    // statement or petition made under an existing Act, as in "APPROVAL OF
+    // SENATORS TO SERVE IN THE MANAGEMENT COMMITTEE UNDER THE PARLIAMENTARY
+    // PENSIONS ACT", and is a topic, not a bill (#189).
+    if !upper.ends_with("BILL") {
         return None;
     }
 
@@ -491,6 +494,18 @@ mod tests {
             bill_name_from_title("KILLING OF CIVILIANS IN MWINGI NORTH"),
             None
         );
+    }
+
+    #[test]
+    fn a_heading_under_an_act_is_not_a_bill() {
+        for heading in [
+            "APPROVAL OF SENATORS TO SERVE IN THE MANAGEMENT COMMITTEE UNDER THE PARLIAMENTARY PENSIONS ACT",
+            "PROPOSAL TO AMEND THE CONSUMER PROTECTION ACT",
+            "NON-OPERATIONALISATION OF SECTION 49 OF THE PREVENTION OF TERRORISM ACT",
+            "EXTENSION OF THE AFRICAN GROWTH AND OPPORTUNITY ACT",
+        ] {
+            assert_eq!(bill_from_title(heading), None, "{heading}");
+        }
     }
 
     #[test]
