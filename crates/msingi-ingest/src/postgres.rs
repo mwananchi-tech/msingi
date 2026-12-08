@@ -3499,15 +3499,15 @@ mod tests {
     fn summary_search_migration_is_idempotent_and_generated() {
         for table in ["bills", "topics"] {
             assert!(SUMMARY_SEARCH_MIGRATION.contains(&format!(
-                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS search_vector tsvector"
+                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS summary_search_vector tsvector"
             )));
             assert!(SUMMARY_SEARCH_MIGRATION.contains(&format!(
-                "CREATE INDEX IF NOT EXISTS {table}_search_vector_idx"
+                "CREATE INDEX IF NOT EXISTS {table}_summary_search_vector_idx"
             )));
         }
         assert_eq!(
             SUMMARY_SEARCH_MIGRATION
-                .matches("GENERATED ALWAYS AS")
+                .matches("GENERATED ALWAYS AS (to_tsvector('simple'::regconfig")
                 .count(),
             2
         );
