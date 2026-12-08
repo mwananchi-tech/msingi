@@ -83,6 +83,8 @@ A joint sitting of the National Assembly and the Senate, such as the President's
 - **Identity.** mzalendo files a joint sitting under each House, sometimes twice, and each House's listing on parliament.go.ke carries its PDF. A joint sitting is identified by its date: a new source of a joint sitting attaches to the one already held that day instead of becoming a second row.
   - `parliament-sources` treats a held joint sitting as a candidate under either House.
   - `parliament-transcripts` relabels a held National Assembly or Senate row "Joint Sitting" when Parliament's PDF says it is one.
+  - `parliament-transcripts --add-missing` adds a joint sitting nobody holds from whichever House's listing comes first, once, as a joint sitting. The other House's copy of the PDF then counts as a held day, and `parliament-sources` attaches it.
+  - `parliament-sources` confirms a joint sitting's video by its date alone. Its YouTube title names the occasion ("STATE OF THE NATION ADDRESS") or either House.
 - **Speakers.** A joint sitting's speakers are matched against members of both Houses.
 - **Merging existing copies.** `msingi-pipeline merge-joint-sittings [--dry-run]` folds the copies held before this into one sitting per day. A row counts as a joint sitting when it's labelled one, or when its transcript opens with the joint heading. The row Parliament's PDF is attached to survives, else the National Assembly's. It takes the others' sources, and any video or captions it lacks, and the others are deleted with their derived rows, which only repeat its own. The command is idempotent; a second run folds nothing.
 

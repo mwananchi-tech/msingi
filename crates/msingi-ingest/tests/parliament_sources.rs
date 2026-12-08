@@ -151,3 +151,134 @@ async fn a_sitting_seen_from_both_sources_stays_one_row() {
     );
     assert_eq!(attached.get(&key), Some(&afternoon_id));
 }
+
+/// Parliament's listings for one joint sitting: each House lists its own
+/// copy of the PDF, and each copy's cover says joint.
+struct JointListings {
+    date: NaiveDate,
+    marker: Uuid,
+}
+
+impl JointListings {
+    fn pdf_url(&self, house: House) -> String {
+        format!(
+            "https://www.parliament.go.ke/sites/default/files/test/{}-senate-{}.pdf",
+            self.marker,
+            house == House::Senate
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl msingi::source::HansardPdfSource for JointListings {
+    async fn hansard_pdfs(
+        &self,
+        house: House,
+        parliament: &str,
+    ) -> Result<msingi::parliament::types::ParliamentHansardCrawl, msingi::source::SourceError>
+    {
+        Ok(msingi::parliament::types::ParliamentHansardCrawl {
+            listings: vec![msingi::parliament::types::ParliamentHansardListing {
+                house,
+                parliament: parliament.to_owned(),
+                date: self.date,
+                session_type: Some("Afternoon Sitting".to_owned()),
+                pdf_url: self.pdf_url(house),
+                file_name: "Joint Sitting".to_owned(),
+                youtube_url: None,
+            }],
+            skipped: Vec::new(),
+        })
+    }
+
+    async fn pdf_cover(
+        &self,
+        _pdf_url: &str,
+    ) -> Result<msingi::hansard_pdf::HansardPdfCover, msingi::source::SourceError> {
+        unreachable!("adding sittings reads the whole transcript")
+    }
+}
+
+#[async_trait::async_trait]
+impl msingi::source::TranscriptSource for JointListings {
+    async fn transcript(&self, url: &str) -> Result<HansardSitting, msingi::source::SourceError> {
+        Ok(HansardSitting {
+            house: House::Joint,
+            date: self.date,
+            url: url.to_owned(),
+            session_type: "Afternoon Sitting".to_owned(),
+            sections: Vec::new(),
+            source: DataSource::Parliament,
+            day_of_week: None,
+            start_time: None,
+            end_time: None,
+            parliament_number: None,
+            session_number: None,
+            speaker_in_chair: None,
+            summary: None,
+            sentiment: None,
+            pdf_url: Some(url.to_owned()),
+        })
+    }
+}
+
+/// A joint sitting only Parliament lists is added once, as a joint sitting,
+/// though both Houses list it and neither listing's House is the PDF's.
+#[tokio::test]
+#[ignore = "requires the explicitly configured local integration database"]
+async fn a_joint_sitting_listed_by_both_houses_is_added_once() {
+    let database_url = std::env::var("MSINGI_TEST_DATABASE_URL")
+        .expect("MSINGI_TEST_DATABASE_URL must be explicitly set");
+    assert_eq!(database_url, LOCAL_TEST_DATABASE_URL);
+
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    let mut test_lock = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(734821950)")
+        .execute(&mut *test_lock)
+        .await
+        .unwrap();
+    let store = PostgresStore::from_pool(pool.clone());
+    store.migrate().await.unwrap();
+
+    let marker = Uuid::new_v4();
+    let parliament = format!("test-parliament-sources-{marker}");
+    // A day no other test holds a sitting on.
+    let date = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
+        + chrono::Days::new((marker.as_u128() % 20_000) as u64);
+    let listings = JointListings { date, marker };
+    let pipeline =
+        msingi_ingest::IngestPipeline::new(msingi::MzalendoHansardScraper::new().unwrap(), store);
+
+    let stats = pipeline
+        .add_parliament_sittings(&listings, &parliament, Some(date), Some(date))
+        .await
+        .unwrap();
+    assert_eq!((stats.added, stats.held_day, stats.failed), (1, 1, 0));
+
+    let (joint, other): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE house = 'Joint Sitting'),
+                count(*) FILTER (WHERE house <> 'Joint Sitting')
+         FROM sittings WHERE date = $1",
+    )
+    .persistent(false)
+    .bind(date)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((joint, other), (1, 0));
+
+    sqlx::query("DELETE FROM sittings WHERE date = $1")
+        .persistent(false)
+        .bind(date)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock(734821950)")
+        .execute(&mut *test_lock)
+        .await
+        .unwrap();
+}

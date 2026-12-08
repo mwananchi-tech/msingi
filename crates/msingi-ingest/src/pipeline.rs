@@ -705,6 +705,10 @@ impl<S: DataStore> IngestPipeline<S> {
     /// the PDF to the held sitting, so this never makes a second sitting for
     /// a day. Run `parliament-sources` afterwards to give the new sittings
     /// their videos.
+    ///
+    /// A joint sitting is listed by both Houses, each with its own PDF whose
+    /// cover says joint. It is taken from whichever listing comes first,
+    /// as one joint sitting, and the other House's PDF is then a held day.
     pub async fn add_parliament_sittings<T>(
         &self,
         source: &T,
@@ -728,7 +732,7 @@ impl<S: DataStore> IngestPipeline<S> {
                 }),
             )
             .await?;
-        let held = match self.store.held_sitting_days().await {
+        let mut held = match self.store.held_sitting_days().await {
             Ok(days) => days.into_iter().collect::<std::collections::HashSet<_>>(),
             Err(error) => {
                 self.store
@@ -782,7 +786,11 @@ impl<S: DataStore> IngestPipeline<S> {
                         continue;
                     }
                 };
-                if sitting.house != listing.house || sitting.date != listing.date {
+                // A joint sitting is listed under each House, so its PDF may
+                // name neither the listing's House nor any one House.
+                let house_matches =
+                    sitting.house == listing.house || sitting.house == msingi::House::Joint;
+                if !house_matches || sitting.date != listing.date {
                     let mismatch = format!(
                         "PDF records {} {}, the listing {} {}",
                         sitting.house, sitting.date, listing.house, listing.date
@@ -790,16 +798,26 @@ impl<S: DataStore> IngestPipeline<S> {
                     run.record_failure(&listing.pdf_url, "validate", &mismatch);
                     continue;
                 }
+                let day = (sitting.house.to_string(), sitting.date);
+                if sitting.house != listing.house && held.contains(&day) {
+                    // The other House's copy of a joint sitting already held
+                    // or added: `parliament-sources` attaches this PDF to it.
+                    stats.held_day += 1;
+                    run.record_already_ingested();
+                    continue;
+                }
                 if let Some(session) = listing.session_type.as_deref() {
                     sitting.session_type = session.to_owned();
                 }
                 if self.dry_run {
+                    held.insert(day);
                     stats.added += 1;
                     run.succeeded += 1;
                     continue;
                 }
                 match self.ingest_sitting(sitting, parliament).await {
                     Ok(_) => {
+                        held.insert(day);
                         stats.added += 1;
                         run.succeeded += 1;
                     }
