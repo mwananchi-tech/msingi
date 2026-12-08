@@ -231,6 +231,7 @@ type HeldSittingRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 /// The lowest name score at which a speaker is linked by name.
@@ -872,7 +873,7 @@ impl PostgresStore {
             r#"
             SELECT id, house, date,
                    COALESCE(NULLIF(raw_json->>'session_type', ''), session_type),
-                   pdf_url, youtube_url, raw_json->>'start_time'
+                   pdf_url, youtube_url, raw_json->>'start_time', raw_json->>'date'
             FROM sittings
             WHERE parliament = $1
             ORDER BY date, id
@@ -885,7 +886,7 @@ impl PostgresStore {
         Ok(rows
             .into_iter()
             .filter_map(
-                |(id, house, date, session_type, pdf_url, youtube_url, start)| {
+                |(id, house, date, session_type, pdf_url, youtube_url, start, recorded)| {
                     let house = match house.as_str() {
                         "National Assembly" => House::NationalAssembly,
                         "Senate" => House::Senate,
@@ -901,6 +902,7 @@ impl PostgresStore {
                         youtube_url,
                         start_time: start
                             .and_then(|t| NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
+                        recorded_date: recorded.and_then(|d| d.parse().ok()),
                     })
                 },
             )
@@ -1602,11 +1604,13 @@ impl DataStore for PostgresStore {
             .collect())
     }
 
-    async fn held_sitting_days(&self) -> Result<Vec<(String, NaiveDate)>> {
-        Ok(sqlx::query_as("SELECT DISTINCT house, date FROM sittings")
-            .persistent(false)
-            .fetch_all(&self.pool)
-            .await?)
+    async fn held_sitting_sessions(&self) -> Result<Vec<(String, NaiveDate, String)>> {
+        Ok(
+            sqlx::query_as("SELECT DISTINCT house, date, session_type FROM sittings")
+                .persistent(false)
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     async fn attached_parliament_pdf_keys(&self) -> Result<Vec<String>> {

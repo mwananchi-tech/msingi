@@ -413,3 +413,147 @@ async fn a_folded_copy_hands_over_its_sources_captions_and_timestamps() {
         .await
         .unwrap();
 }
+
+/// One day on Parliament's Senate listing: an afternoon PDF whose transcript
+/// says the House met at 2.30 p.m., and a second "afternoon" PDF whose
+/// transcript gives no start time.
+struct SessionListings {
+    date: NaiveDate,
+    marker: Uuid,
+}
+
+impl SessionListings {
+    fn pdf_url(&self, n: u8) -> String {
+        format!(
+            "https://www.parliament.go.ke/sites/default/files/test/{}-session-{n}.pdf",
+            self.marker
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl msingi::source::HansardPdfSource for SessionListings {
+    async fn hansard_pdfs(
+        &self,
+        house: House,
+        parliament: &str,
+    ) -> Result<msingi::parliament::types::ParliamentHansardCrawl, msingi::source::SourceError>
+    {
+        let listing = |n| msingi::parliament::types::ParliamentHansardListing {
+            house,
+            parliament: parliament.to_owned(),
+            date: self.date,
+            session_type: Some("Afternoon Sitting".to_owned()),
+            pdf_url: self.pdf_url(n),
+            file_name: format!("Afternoon {n}"),
+            youtube_url: None,
+        };
+        Ok(msingi::parliament::types::ParliamentHansardCrawl {
+            listings: if house == House::Senate {
+                vec![listing(1), listing(2)]
+            } else {
+                Vec::new()
+            },
+            skipped: Vec::new(),
+        })
+    }
+
+    async fn pdf_cover(
+        &self,
+        _pdf_url: &str,
+    ) -> Result<msingi::hansard_pdf::HansardPdfCover, msingi::source::SourceError> {
+        unreachable!("adding sittings reads the whole transcript")
+    }
+}
+
+#[async_trait::async_trait]
+impl msingi::source::TranscriptSource for SessionListings {
+    async fn transcript(&self, url: &str) -> Result<HansardSitting, msingi::source::SourceError> {
+        let timed = url == self.pdf_url(1);
+        Ok(HansardSitting {
+            house: House::Senate,
+            date: self.date,
+            url: url.to_owned(),
+            session_type: if timed {
+                "Afternoon Sitting"
+            } else {
+                "Sitting"
+            }
+            .to_owned(),
+            source: DataSource::Parliament,
+            day_of_week: None,
+            start_time: timed.then(|| chrono::NaiveTime::from_hms_opt(14, 30, 0).unwrap()),
+            pdf_url: Some(url.to_owned()),
+            ..sitting(0, "")
+        })
+    }
+}
+
+/// A day we hold only the morning of gets its afternoon from Parliament,
+/// when the PDF's own start time says afternoon; a PDF with no start time is
+/// left alone (#202).
+#[tokio::test]
+#[ignore = "requires the explicitly configured local integration database"]
+async fn a_held_day_gets_the_session_it_lacks_from_parliament() {
+    let database_url = std::env::var("MSINGI_TEST_DATABASE_URL")
+        .expect("MSINGI_TEST_DATABASE_URL must be explicitly set");
+    assert_eq!(database_url, LOCAL_TEST_DATABASE_URL);
+
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    let mut test_lock = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(734821950)")
+        .execute(&mut *test_lock)
+        .await
+        .unwrap();
+    let store = PostgresStore::from_pool(pool.clone());
+    store.migrate().await.unwrap();
+
+    let marker = Uuid::new_v4();
+    let parliament = format!("test-parliament-sources-{marker}");
+    let date = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
+        + chrono::Days::new((marker.as_u128() % 20_000) as u64);
+    let document = 800_000_000 + (marker.as_u128() % 99_000_000) as u64;
+    let morning = HansardSitting {
+        date,
+        start_time: chrono::NaiveTime::from_hms_opt(9, 30, 0),
+        ..sitting(document, "Morning Sitting")
+    };
+    store
+        .reconcile_sitting(&morning, &parliament, &[], &[], &[])
+        .await
+        .unwrap();
+
+    let listings = SessionListings { date, marker };
+    let pipeline =
+        msingi_ingest::IngestPipeline::new(msingi::MzalendoHansardScraper::new().unwrap(), store);
+    let stats = pipeline
+        .add_parliament_sittings(&listings, &parliament, Some(date), Some(date))
+        .await
+        .unwrap();
+    assert_eq!((stats.added, stats.held_day, stats.failed), (1, 1, 0));
+
+    let sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT session_type FROM sittings WHERE date = $1 ORDER BY session_type",
+    )
+    .persistent(false)
+    .bind(date)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sessions, ["Afternoon Sitting", "Morning Sitting"]);
+
+    sqlx::query("DELETE FROM sittings WHERE date = $1")
+        .persistent(false)
+        .bind(date)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock(734821950)")
+        .execute(&mut *test_lock)
+        .await
+        .unwrap();
+}

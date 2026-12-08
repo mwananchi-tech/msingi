@@ -698,13 +698,15 @@ impl<S: DataStore> IngestPipeline<S> {
 
     /// Add the sittings only Parliament lists: a Hansard PDF on a House's
     /// listing, in the date range, for a House and day we hold no sitting
-    /// for. Each is read from the PDF, checked against the listing's House
-    /// and date, and stored as a new sitting whose identity is the PDF.
+    /// for, or for a session of a held day that we don't hold. Each is read
+    /// from the PDF, checked against the listing's House and date, and
+    /// stored as a new sitting whose identity is the PDF.
     ///
-    /// Days we already hold are left to `parliament-sources`, which attaches
-    /// the PDF to the held sitting, so this never makes a second sitting for
-    /// a day. Run `parliament-sources` afterwards to give the new sittings
-    /// their videos.
+    /// A held session is left to `parliament-sources`, which attaches the
+    /// PDF to the held sitting. On a held day, a new session is added only
+    /// when the PDF's own start time gives it (mzalendo sometimes holds only
+    /// one of a day's sittings, #202), never on the file name alone. Run
+    /// `parliament-sources` afterwards to give the new sittings their videos.
     ///
     /// A joint sitting is listed by both Houses, each with its own PDF whose
     /// cover says joint. It is taken from whichever listing comes first,
@@ -732,8 +734,8 @@ impl<S: DataStore> IngestPipeline<S> {
                 }),
             )
             .await?;
-        let mut held = match self.store.held_sitting_days().await {
-            Ok(days) => days.into_iter().collect::<std::collections::HashSet<_>>(),
+        let mut held_sessions = match self.store.held_sitting_sessions().await {
+            Ok(rows) => rows.into_iter().collect::<std::collections::HashSet<_>>(),
             Err(error) => {
                 self.store
                     .finish_ingestion_run(run_id, &failed_before_discovery(&error.to_string()))
@@ -751,6 +753,10 @@ impl<S: DataStore> IngestPipeline<S> {
                     return Err(error);
                 }
             };
+        let mut held: std::collections::HashSet<(String, chrono::NaiveDate)> = held_sessions
+            .iter()
+            .map(|(house, date, _)| (house.clone(), *date))
+            .collect();
         let mut run = RunAccumulator::default();
         let mut stats = NewParliamentSittings::default();
         for house in [msingi::House::NationalAssembly, msingi::House::Senate] {
@@ -774,7 +780,14 @@ impl<S: DataStore> IngestPipeline<S> {
                     run.record_already_ingested();
                     continue;
                 }
-                if held.contains(&(house.to_string(), listing.date)) {
+                // A held day is skipped unless the listing names a session we
+                // don't hold for it: mzalendo sometimes has only one of a
+                // day's sittings (#202).
+                if held.contains(&(house.to_string(), listing.date))
+                    && listing.session_type.as_ref().is_none_or(|session| {
+                        held_sessions.contains(&(house.to_string(), listing.date, session.clone()))
+                    })
+                {
                     stats.held_day += 1;
                     run.record_already_ingested();
                     continue;
@@ -813,7 +826,25 @@ impl<S: DataStore> IngestPipeline<S> {
                 {
                     sitting.session_type = session.to_owned();
                 }
+                // On a held day, a sitting is added only for a session its own
+                // start time gives and we don't hold: never on a label alone.
+                if held.contains(&day)
+                    && (sitting
+                        .start_time
+                        .is_none_or(|time| time < crate::sessions::EARLIEST_SITTING)
+                        || held_sessions.contains(&(
+                            day.0.clone(),
+                            day.1,
+                            sitting.session_type.clone(),
+                        )))
+                {
+                    stats.held_day += 1;
+                    run.record_already_ingested();
+                    continue;
+                }
+                let session_key = (day.0.clone(), day.1, sitting.session_type.clone());
                 if self.dry_run {
+                    held_sessions.insert(session_key);
                     held.insert(day);
                     stats.added += 1;
                     run.succeeded += 1;
@@ -821,6 +852,7 @@ impl<S: DataStore> IngestPipeline<S> {
                 }
                 match self.ingest_sitting(sitting, parliament).await {
                     Ok(_) => {
+                        held_sessions.insert(session_key);
                         held.insert(day);
                         stats.added += 1;
                         run.succeeded += 1;
