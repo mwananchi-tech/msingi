@@ -137,6 +137,80 @@ pub enum StorageVerdict {
     ReadOnly { size_mb: u64 },
 }
 
+/// Fold copies of one sitting into `survivor`, inside `tx`.
+///
+/// The survivor takes the copies' sources, so their URLs still resolve to
+/// it, and any video, captions or section timestamps it lacks. The copies
+/// are then deleted with their derived rows, which only repeat the
+/// survivor's.
+async fn fold_sittings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    survivor: Uuid,
+    duplicates: &[Uuid],
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE sittings sv SET
+            youtube_url = COALESCE(sv.youtube_url,
+                (SELECT d.youtube_url FROM sittings d
+                 WHERE d.id = ANY($2) AND d.youtube_url IS NOT NULL
+                 ORDER BY d.id LIMIT 1)),
+            youtube_transcript = COALESCE(sv.youtube_transcript,
+                (SELECT d.youtube_transcript FROM sittings d
+                 WHERE d.id = ANY($2) AND d.youtube_transcript IS NOT NULL
+                 ORDER BY d.id LIMIT 1))
+        WHERE sv.id = $1
+        "#,
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(duplicates)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO sitting_captions (sitting_id, segments)
+        SELECT $1, c.segments FROM sitting_captions c
+        WHERE c.sitting_id = ANY($2)
+        ORDER BY c.sitting_id LIMIT 1
+        ON CONFLICT (sitting_id) DO NOTHING
+        "#,
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(duplicates)
+    .execute(&mut **tx)
+    .await?;
+    // One copy's timestamps, and only when the survivor has none: two sets
+    // would collide on the section identity.
+    sqlx::query(
+        r#"
+        UPDATE sitting_section_timestamps SET sitting_id = $1
+        WHERE sitting_id = (SELECT t.sitting_id FROM sitting_section_timestamps t
+                            WHERE t.sitting_id = ANY($2)
+                            ORDER BY t.sitting_id LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM sitting_section_timestamps t WHERE t.sitting_id = $1)
+        "#,
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(duplicates)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE sitting_sources SET sitting_id = $1 WHERE sitting_id = ANY($2)")
+        .persistent(false)
+        .bind(survivor)
+        .bind(duplicates)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM sittings WHERE id = ANY($1)")
+        .persistent(false)
+        .bind(duplicates)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// One day's copies of a joint sitting, folded into `survivor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JointSittingMerge {
@@ -144,6 +218,9 @@ pub struct JointSittingMerge {
     pub survivor: Uuid,
     pub duplicates: Vec<Uuid>,
 }
+
+/// id, house, date, session_type, start_time, from_parliament, size
+type HeldSessionRow = (Uuid, String, NaiveDate, String, Option<String>, bool, i64);
 
 /// id, house, date, session_type, pdf_url, youtube_url
 type HeldSittingRow = (
@@ -562,38 +639,7 @@ impl PostgresStore {
             };
             if !dry_run {
                 let mut tx = self.pool.begin().await?;
-                sqlx::query(
-                    r#"
-                    UPDATE sittings sv SET
-                        youtube_url = COALESCE(sv.youtube_url,
-                            (SELECT d.youtube_url FROM sittings d
-                             WHERE d.id = ANY($2) AND d.youtube_url IS NOT NULL
-                             ORDER BY d.id LIMIT 1)),
-                        youtube_transcript = COALESCE(sv.youtube_transcript,
-                            (SELECT d.youtube_transcript FROM sittings d
-                             WHERE d.id = ANY($2) AND d.youtube_transcript IS NOT NULL
-                             ORDER BY d.id LIMIT 1))
-                    WHERE sv.id = $1
-                    "#,
-                )
-                .persistent(false)
-                .bind(survivor)
-                .bind(duplicates)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(
-                    "UPDATE sitting_sources SET sitting_id = $1 WHERE sitting_id = ANY($2)",
-                )
-                .persistent(false)
-                .bind(survivor)
-                .bind(duplicates)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query("DELETE FROM sittings WHERE id = ANY($1)")
-                    .persistent(false)
-                    .bind(duplicates)
-                    .execute(&mut *tx)
-                    .await?;
+                fold_sittings(&mut tx, survivor, duplicates).await?;
                 sqlx::query(
                     r#"
                     UPDATE sittings SET
@@ -611,6 +657,113 @@ impl PostgresStore {
             merges.push(merge);
         }
         Ok(merges)
+    }
+
+    /// Every held sitting with what the session repair needs (#202).
+    pub async fn held_sessions(&self) -> Result<Vec<crate::sessions::HeldSession>> {
+        let rows: Vec<HeldSessionRow> = sqlx::query_as(
+            r#"
+                SELECT s.id, s.house, s.date, s.session_type,
+                       s.raw_json->>'start_time',
+                       EXISTS (SELECT 1 FROM sitting_sources ss
+                               JOIN data_sources ds ON ds.id = ss.data_source_id
+                               WHERE ss.sitting_id = s.id AND ds.source_key = $1),
+                       octet_length(s.raw_json::text)::bigint
+                FROM sittings s
+                ORDER BY s.date, s.house, s.id
+                "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, house, date, session_type, start, from_parliament, size)| {
+                    crate::sessions::HeldSession {
+                        id,
+                        house,
+                        date,
+                        session_type,
+                        start_time: start
+                            .and_then(|t| chrono::NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
+                        from_parliament,
+                        size,
+                        opening: None,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// A fingerprint of each sitting's first five speeches, whitespace
+    /// folded and each cut to 300 characters: copies of one sitting share
+    /// it, and two sittings almost never do.
+    pub async fn opening_fingerprints(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            r#"
+            WITH speeches AS (
+                SELECT s.id,
+                       row_number() OVER (PARTITION BY s.id
+                                          ORDER BY sec.ord, sub.ord NULLS FIRST, con.ord) AS n,
+                       con.c->>'content' AS content
+                FROM sittings s
+                CROSS JOIN LATERAL jsonb_array_elements(s.raw_json->'sections')
+                    WITH ORDINALITY sec(v, ord)
+                LEFT JOIN LATERAL jsonb_array_elements(sec.v->'subsections')
+                    WITH ORDINALITY sub(v, ord) ON TRUE
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    COALESCE(sub.v->'contributions', sec.v->'contributions'))
+                    WITH ORDINALITY con(c, ord)
+                WHERE s.id = ANY($1)
+            )
+            SELECT id,
+                   md5(string_agg(left(regexp_replace(content, '\s+', ' ', 'g'), 300),
+                                  '|' ORDER BY n))
+            FROM speeches
+            WHERE n <= 5
+            GROUP BY id
+            "#,
+        )
+        .persistent(false)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Apply a session repair: fold each group of copies into its survivor,
+    /// then relabel. Each fold is one transaction, as in
+    /// [`Self::merge_joint_sittings`].
+    pub async fn apply_session_repairs(
+        &self,
+        plan: &crate::sessions::SessionRepairPlan,
+    ) -> Result<()> {
+        for fold in &plan.folds {
+            let mut tx = self.pool.begin().await?;
+            fold_sittings(&mut tx, fold.survivor, &fold.duplicates).await?;
+            tx.commit().await?;
+        }
+        for relabel in &plan.relabels {
+            sqlx::query(
+                r#"
+                UPDATE sittings SET
+                    session_type = $2,
+                    raw_json = jsonb_set(raw_json, '{session_type}', to_jsonb($2::text))
+                WHERE id = $1
+                "#,
+            )
+            .persistent(false)
+            .bind(relabel.id)
+            .bind(&relabel.to)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
     /// Every bill, as the Kenya Law matcher sees it.

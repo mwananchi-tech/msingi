@@ -65,6 +65,91 @@ enum Command {
     /// Fold each joint sitting's copies (mzalendo files one under each
     /// House) into one sitting per day, labelled joint. Needs no LLM.
     MergeJointSittings(MergeJointSittingsCmd),
+    /// Relabel each sitting's session from its start time, and fold the
+    /// sittings that then share a House, day and session into one (#202).
+    /// Needs no LLM.
+    FixSessions(FixSessionsCmd),
+}
+
+#[derive(Args)]
+struct FixSessionsCmd {
+    /// List what would change without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl FixSessionsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        let mut held = match store.held_sessions().await {
+            Ok(held) => held,
+            Err(error) => {
+                log::error!("fix-sessions failed: {error}");
+                process::exit(1);
+            }
+        };
+        let candidates = msingi_ingest::sessions::fold_candidates(&held);
+        let openings = match store.opening_fingerprints(&candidates).await {
+            Ok(openings) => openings,
+            Err(error) => {
+                log::error!("fix-sessions failed: {error}");
+                process::exit(1);
+            }
+        };
+        for row in &mut held {
+            row.opening = openings.get(&row.id).cloned();
+        }
+        let plan = msingi_ingest::sessions::plan_session_repairs(&held);
+        for fold in &plan.folds {
+            log::info!(
+                "fix-sessions: {} {} {} keeps {}, folds in {:?}",
+                fold.date,
+                fold.house,
+                fold.session_type,
+                fold.survivor,
+                fold.duplicates
+            );
+        }
+        for relabel in &plan.relabels {
+            log::info!(
+                "fix-sessions: {} {} {}: {} -> {}",
+                relabel.date,
+                relabel.house,
+                relabel.id,
+                relabel.from,
+                relabel.to
+            );
+        }
+        for review in &plan.review {
+            log::warn!(
+                "fix-sessions: {} {} {}: {} and {:?} share a session but open differently; left apart for review",
+                review.date,
+                review.house,
+                review.session_type,
+                review.survivor,
+                review.duplicates
+            );
+        }
+        for id in &plan.unclear {
+            log::warn!("fix-sessions: {id} has a start time too early to be real; left as it is");
+        }
+        let folded: usize = plan.folds.iter().map(|fold| fold.duplicates.len()).sum();
+        let summary = format!(
+            "fix-sessions: {} relabelled, {folded} copie(s) folded into {} sitting(s), {} to review, {} unclear",
+            plan.relabels.len(),
+            plan.folds.len(),
+            plan.review.len(),
+            plan.unclear.len()
+        );
+        if self.dry_run {
+            log::info!("{summary} (dry run, nothing changed)");
+            return;
+        }
+        if let Err(error) = store.apply_session_repairs(&plan).await {
+            log::error!("fix-sessions failed: {error}");
+            process::exit(1);
+        }
+        log::info!("{summary}");
+    }
 }
 
 #[derive(Args)]
@@ -1930,6 +2015,7 @@ async fn main() {
         }
         Command::ParliamentSources(cmd) => cmd.run(&store).await,
         Command::MergeJointSittings(cmd) => cmd.run(&store).await,
+        Command::FixSessions(cmd) => cmd.run(&store).await,
         Command::ParliamentTranscripts(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)

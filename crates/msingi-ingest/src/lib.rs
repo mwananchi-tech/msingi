@@ -12,6 +12,7 @@ pub mod parliament_sources;
 pub mod pipeline;
 pub mod postgres;
 mod prompt;
+pub mod sessions;
 pub mod store;
 pub mod summarize;
 pub mod youtube;
