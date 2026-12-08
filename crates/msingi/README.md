@@ -14,6 +14,8 @@ The core library of [msingi](https://github.com/mwananchi-tech/msingi) (formerly
 
 Where the data is the same, the scrapers return the same types: a transcript is a `HansardSitting` whichever source read it. Most types are re-exported at the crate root. The [source traits](#source-traits) let code work with any scraper that offers a kind of data.
 
+**Before redistributing data** fetched with msingi, read [DATA_LICENSING.md](https://github.com/mwananchi-tech/msingi/blob/main/DATA_LICENSING.md). The data belongs to its sources, and the GPL covers only the code.
+
 ## Features
 
 Every source is a Cargo feature, and all three are on by default. Turn off the defaults to build only the sources you use: the HTTP client, HTML parser, PDF extractor and the other source-only dependencies are enabled by these features.
