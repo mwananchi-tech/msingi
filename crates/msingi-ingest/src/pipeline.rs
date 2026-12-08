@@ -562,6 +562,7 @@ impl<S: DataStore> IngestPipeline<S> {
         source: &T,
         parliament: &str,
         reparse: bool,
+        skip: &std::collections::HashSet<String>,
     ) -> Result<ParliamentTranscriptStats>
     where
         T: msingi::source::TranscriptSource + ?Sized,
@@ -593,8 +594,9 @@ impl<S: DataStore> IngestPipeline<S> {
         let mut stats = ParliamentTranscriptStats::default();
         for target in targets {
             // Already read from Parliament's PDF: nothing to do, unless a
-            // parser fix asks for every PDF to be read again.
-            if target.from_parliament && !reparse {
+            // parser fix asks for every PDF to be read again. A PDF in
+            // `skip` was read by a run that stopped part-way.
+            if (target.from_parliament && !reparse) || skip.contains(&target.pdf_url) {
                 stats.already += 1;
                 run.record_already_ingested();
                 continue;

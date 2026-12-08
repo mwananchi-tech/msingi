@@ -129,6 +129,11 @@ struct ParliamentTranscriptsCmd {
     #[arg(long)]
     reparse: bool,
 
+    /// A file of PDF URLs to leave out, one per line: those a stopped
+    /// --reparse already read, so a restart carries on where it stopped
+    #[arg(long, value_name = "FILE")]
+    skip: Option<std::path::PathBuf>,
+
     /// Read and compare without writing
     #[arg(long)]
     dry_run: bool,
@@ -143,9 +148,27 @@ impl ParliamentTranscriptsCmd {
             log::error!("parliament-transcripts: could not build the scraper: {e}");
             process::exit(1);
         });
+        let skip: std::collections::HashSet<String> = match &self.skip {
+            None => Default::default(),
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                Err(e) => {
+                    log::error!(
+                        "parliament-transcripts: could not read {}: {e}",
+                        path.display()
+                    );
+                    process::exit(1);
+                }
+            },
+        };
         let mut failed = false;
         match pipeline
-            .ingest_parliament_transcripts(&scraper, &self.parliament, self.reparse)
+            .ingest_parliament_transcripts(&scraper, &self.parliament, self.reparse, &skip)
             .await
         {
             Ok(stats) => log::info!("parliament-transcripts: {stats}"),
