@@ -16,9 +16,9 @@ pub mod types;
 
 use async_trait::async_trait;
 
-use crate::source::{CommitteeSource, HansardPdfSource, Source, SourceError, TranscriptSource};
+use crate::source::{CommitteeSource, HansardPdfSource, SourceError, TranscriptSource};
 
-pub(crate) const BASE_URL: &str = "https://www.parliament.go.ke";
+pub(crate) const BASE_URL: &str = crate::urls::PARLIAMENT;
 
 pub use scraper::{ParliamentScraper, ScraperError};
 
@@ -27,15 +27,6 @@ pub use scraper::{ParliamentScraper, ScraperError};
 /// read for this one alone.
 pub fn current_parliament() -> &'static str {
     crate::dates::parliament_for_date(chrono::Utc::now().date_naive())
-}
-
-impl Source for ParliamentScraper {
-    fn key(&self) -> &'static str {
-        "parliament-go-ke"
-    }
-    fn name(&self) -> &'static str {
-        "Parliament of Kenya"
-    }
 }
 
 #[async_trait]

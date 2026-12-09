@@ -42,19 +42,44 @@ pub fn weekday_matches(date: NaiveDate, weekday: &str) -> bool {
     weekday.eq_ignore_ascii_case(actual)
 }
 
+/// Each parliament's first sitting, newest first.
+const FIRST_SITTINGS: [(i32, u32, u32, &str); 6] = [
+    (2022, 9, 8, "13th-parliament"),
+    (2017, 8, 31, "12th-parliament"),
+    (2013, 3, 28, "11th-parliament"),
+    (2008, 1, 15, "10th-parliament"),
+    (2003, 1, 1, "9th-parliament"),
+    (1998, 1, 1, "8th-parliament"),
+];
+
+/// The first sitting of `parliament` ("13th-parliament"), if it is one we
+/// know.
+pub fn parliament_first_sitting(parliament: &str) -> Option<NaiveDate> {
+    FIRST_SITTINGS
+        .iter()
+        .find(|(_, _, _, name)| *name == parliament)
+        .and_then(|(y, m, d, _)| NaiveDate::from_ymd_opt(*y, *m, *d))
+}
+
 /// The parliament sitting on a date, by the first sitting of each.
 pub fn parliament_for_date(date: NaiveDate) -> &'static str {
-    const FIRST_SITTINGS: [(i32, u32, u32, &str); 6] = [
-        (2022, 9, 8, "13th-parliament"),
-        (2017, 8, 31, "12th-parliament"),
-        (2013, 3, 28, "11th-parliament"),
-        (2008, 1, 15, "10th-parliament"),
-        (2003, 1, 1, "9th-parliament"),
-        (1998, 1, 1, "8th-parliament"),
-    ];
     FIRST_SITTINGS
         .iter()
         .find(|(y, m, d, _)| NaiveDate::from_ymd_opt(*y, *m, *d).is_some_and(|first| date >= first))
         .map(|(_, _, _, parliament)| *parliament)
         .unwrap_or("7th-parliament")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parliament_starts_at_its_first_sitting() {
+        assert_eq!(
+            parliament_first_sitting("13th-parliament"),
+            NaiveDate::from_ymd_opt(2022, 9, 8)
+        );
+        assert_eq!(parliament_first_sitting("test-parliament"), None);
+    }
 }

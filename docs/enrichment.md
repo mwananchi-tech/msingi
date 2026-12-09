@@ -7,6 +7,7 @@ Entry points:
 - `crates/msingi-ingest/src/bin/pipeline.rs` — CLI and the per-target batch loops (`run_bill_mentions`, `run_sittings`, …)
 - `crates/msingi-ingest/src/enricher/chat_completions.rs` — `ChatCompletionsSummarizer`, the provider-agnostic LLM client
 - `crates/msingi-ingest/src/enricher/prompts.rs` — prompt builders and transcript rendering
+- `crates/msingi-ingest/prompts/` — the prompt text itself, one markdown file per prompt (`prompts/README.md` lists them)
 - `crates/msingi-ingest/src/postgres.rs` — `pending_*` queries and `store_*_summary` writes
 
 ## The summarizer
@@ -103,17 +104,17 @@ The sitting summary prompt asks for fixed markdown sections (Bills and Legislati
 
 `transcript_to_text` renders a sitting's stored `raw_json` (camelCase keys) into `[Speaker]: content` lines under `##` section / `###` subsection headings; appearance-level prompts ship the whole transcript and tell the model to focus on one section.
 
+Bill and topic summaries are also searchable. Migration 0036 gives `bills` and `topics` a generated `summary_search_vector` column with a GIN index on each. It uses the unstemmed `simple` configuration: English stemming turns "housing" into "hous", which matches "House" in nearly every summary. Postgres recomputes it whenever enrichment writes a summary, so no target writes it. Bunge Hub's search reads it, and ranks title matches above matches only a summary makes.
+
 ## The youtube target (no LLM)
 
 `youtube` is enrichment without a model. It runs three stages per pending sitting, reusing whatever already landed:
 
-1. **Stream link.** The channel's archived streams are listed via `yt-dlp --flat-playlist` (the full catalog, thousands of streams back years; the recent-window HTML scrape is the fallback when yt-dlp is unavailable). Stream titles are matched to sittings by house, date, and morning/afternoon marker, and every stored link is gated on the stream's exact live-start timestamp agreeing with the sitting's date and session, so a drifted title can miss a candidate but never produce a wrong link.
-2. **Transcript.** The auto-generated captions, fetched through yt-dlp as `json3` (YouTube's `timedtext` endpoint is pot-gated against scraping contexts). Stored as timestamped `sitting_transcript_segments` rows, the canonical form, with the flattened reading text derived into `sittings.youtube_transcript`.
+1. **Stream link.** The link comes from Parliament's Hansard listing. `parliament-sources` (see [ingestion.md](ingestion.md#attaching-parliaments-pdfs-parliament-sources)) stores the listing's video on a sitting when the video's title names the same House and date, and keeps the listing's link in the attached source's metadata either way. For a sitting still without a link, this stage takes that listed video and stores it only if the stream's exact live-start time, from its watch page, agrees with the sitting's date and morning/afternoon session. A sitting whose listing offers no video is not queued. The channel scrape and title matching this stage used to rely on were removed (#170): the channel page only listed recent streams, which the listing already covers, and it was what tripped YouTube's bot checks (#119).
+2. **Transcript.** The auto-generated captions, fetched through yt-dlp as `json3` (YouTube's `timedtext` endpoint is pot-gated against scraping contexts). Stored as one timestamped `[start_ms, text]` array per sitting in `sitting_captions`, the canonical form, with the flattened reading text derived into `sittings.youtube_transcript`.
 3. **Section alignment.** The official transcript's section boundaries are aligned against the caption timeline: each boundary is probed with its opening 12 words and its title, and a probe matches only after the previous boundary's timestamp, walking past occurrences in the sitting summary that enumerates the day's orders. Results land in `sitting_section_timestamps`, which Bunge Hub renders as tap-to-seek chips on section headers. Unmatched boundaries get no chip, never a wrong jump.
 
-Most links now come from Parliament's Hansard listing instead: `parliament-sources` (see [ingestion.md](ingestion.md#attaching-parliaments-pdfs-parliament-sources)) gives each attached sitting the video its listing row links, once the video's title names the same House and date. Those sittings skip stage 1 and go straight to the transcript. The channel scrape stays as the fallback for sittings the listing leaves without a confirmed video.
-
-Its pending semantics differ from the LLM targets: a sitting stays pending while it lacks a link, a transcript, or alignment, and each pass is a **single scan of the most recent 500 pending sittings** — the loop-until-empty batch shape would never terminate, since the channel covers sittings the database may not have and vice versa. yt-dlp must be on `PATH` (CI installs it per run; locally `brew install yt-dlp`); without it the target degrades to the recent-window HTML listing and link-only enrichment, retried next run.
+Its pending semantics differ from the LLM targets: a sitting stays pending while it lacks a link, a transcript, or alignment, and each pass is a **single scan of the most recent 500 pending sittings** — a sitting can stay pending for a long time (captions not yet published, a bot check), and the loop-until-empty batch shape would never terminate. yt-dlp must be on `PATH` (CI installs it per run; locally `brew install yt-dlp`); without it transcripts fail and are retried next run.
 
 ## The standings target (no LLM)
 
@@ -354,7 +355,9 @@ Comment feeds are skipped.
 
 Feeds only hold the last day or so. Paged feeds (WordPress, `?paged=N`) are
 read back until 36 hours ago or ten pages; a feed that ignores the parameter
-returns page one again, which adds nothing new and ends the walk. Each story
+returns page one again, which adds nothing new and ends the walk. A feed whose
+first page fails is retried once after five seconds: Nation's CDN has answered
+its working feed with a one-off 404, and that feed holds only 25 stories. Each story
 is stored once by URL in `news_articles`: headline, outlet, publication date,
 image, and the first 400 characters of the feed's description as plain text.
 The snippet is used only for matching and is never shown. Article text is

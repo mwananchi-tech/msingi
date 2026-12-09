@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::future;
 use msingi::MzalendoHansardScraper;
 use msingi_ingest::{
-    DataStore, IngestPipeline,
+    DataStore, IngestPipeline, StorageVerdict,
     enricher::{
         ChatCompletionsSummarizer,
         guard::{BatchGuard, StopReason, fetch_with_retry},
@@ -35,6 +35,13 @@ struct Cli {
     #[arg(long, env = "METRICS_URL")]
     metrics_url: Option<String>,
 
+    /// The database plan's disk limit in megabytes (500 on Supabase's free
+    /// plan). From 80% of it, every run logs a warning, as a GitHub Actions
+    /// annotation too, so the database is not found full when writes stop.
+    /// Empty means unset, as an unset Actions variable passes it.
+    #[arg(long, env = "DB_SIZE_LIMIT_MB")]
+    db_size_limit_mb: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -55,6 +62,161 @@ enum Command {
     /// Make Parliament's own PDF the transcript of each held sitting it is
     /// attached to (run parliament-sources first). Needs no LLM.
     ParliamentTranscripts(ParliamentTranscriptsCmd),
+    /// Fold each joint sitting's copies (mzalendo files one under each
+    /// House) into one sitting per day, labelled joint. Needs no LLM.
+    MergeJointSittings(MergeJointSittingsCmd),
+    /// Relabel each sitting's session from its start time, and fold the
+    /// sittings that then share a House, day and session into one (#202).
+    /// Needs no LLM.
+    FixSessions(FixSessionsCmd),
+    /// Give every bill its own page and every page one bill: split pages
+    /// that held several bills of one name, gather a bill spread over
+    /// several pages, and take each sponsor from the bill's movers (#213).
+    /// Reads the stored transcripts; needs no LLM.
+    FixBills(FixBillsCmd),
+}
+
+#[derive(Args)]
+struct FixBillsCmd {
+    /// List what would change without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl FixBillsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        match store.fix_bills(self.dry_run).await {
+            Ok(report) => {
+                for line in &report.details {
+                    log::info!("fix-bills: {line}");
+                }
+                log::info!("fix-bills: {report}");
+            }
+            Err(error) => {
+                log::error!("fix-bills failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
+}
+
+#[derive(Args)]
+struct FixSessionsCmd {
+    /// List what would change without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl FixSessionsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        let mut held = match store.held_sessions().await {
+            Ok(held) => held,
+            Err(error) => {
+                log::error!("fix-sessions failed: {error}");
+                process::exit(1);
+            }
+        };
+        let candidates = msingi_ingest::sessions::fold_candidates(&held);
+        let openings = match store.opening_fingerprints(&candidates).await {
+            Ok(openings) => openings,
+            Err(error) => {
+                log::error!("fix-sessions failed: {error}");
+                process::exit(1);
+            }
+        };
+        for row in &mut held {
+            row.opening = openings.get(&row.id).cloned();
+        }
+        let plan = msingi_ingest::sessions::plan_session_repairs(&held);
+        for fold in &plan.folds {
+            log::info!(
+                "fix-sessions: {} {} {} keeps {}, folds in {:?}",
+                fold.date,
+                fold.house,
+                fold.session_type,
+                fold.survivor,
+                fold.duplicates
+            );
+        }
+        for relabel in &plan.relabels {
+            log::info!(
+                "fix-sessions: {} {} {}: {} -> {}",
+                relabel.date,
+                relabel.house,
+                relabel.id,
+                relabel.from,
+                relabel.to
+            );
+        }
+        for review in &plan.review {
+            log::warn!(
+                "fix-sessions: {} {} {}: {} and {:?} share a session but open differently; left apart for review",
+                review.date,
+                review.house,
+                review.session_type,
+                review.survivor,
+                review.duplicates
+            );
+        }
+        for id in &plan.unclear {
+            log::warn!("fix-sessions: {id} has a start time too early to be real; left as it is");
+        }
+        let folded: usize = plan.folds.iter().map(|fold| fold.duplicates.len()).sum();
+        let summary = format!(
+            "fix-sessions: {} relabelled, {folded} copie(s) folded into {} sitting(s), {} to review, {} unclear",
+            plan.relabels.len(),
+            plan.folds.len(),
+            plan.review.len(),
+            plan.unclear.len()
+        );
+        if self.dry_run {
+            log::info!("{summary} (dry run, nothing changed)");
+            return;
+        }
+        if let Err(error) = store.apply_session_repairs(&plan).await {
+            log::error!("fix-sessions failed: {error}");
+            process::exit(1);
+        }
+        log::info!("{summary}");
+    }
+}
+
+#[derive(Args)]
+struct MergeJointSittingsCmd {
+    /// List what would be merged without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl MergeJointSittingsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        match store.merge_joint_sittings(self.dry_run).await {
+            Ok(merges) => {
+                for merge in &merges {
+                    log::info!(
+                        "merge-joint-sittings: {} keeps {}, folds in {:?}",
+                        merge.date,
+                        merge.survivor,
+                        merge.duplicates
+                    );
+                }
+                let folded: usize = merges.iter().map(|merge| merge.duplicates.len()).sum();
+                log::info!(
+                    "merge-joint-sittings: {} joint sitting(s), {folded} copie(s) folded in{}",
+                    merges.len(),
+                    if self.dry_run {
+                        " (dry run, nothing changed)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Err(error) => {
+                log::error!("merge-joint-sittings failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -76,20 +238,53 @@ struct ParliamentTranscriptsCmd {
     #[arg(long)]
     end_date: Option<NaiveDate>,
 
+    /// Read again the sittings already taken from Parliament's PDF, after
+    /// a parser fix
+    #[arg(long)]
+    reparse: bool,
+
+    /// A file of PDF URLs to leave out, one per line (lines starting with #
+    /// are ignored): those a stopped --reparse already read, so a restart
+    /// carries on where it stopped, or PDFs the parser can't read yet
+    /// (crates/msingi-ingest/known-unreadable-pdfs.txt)
+    #[arg(long, value_name = "FILE")]
+    skip: Option<std::path::PathBuf>,
+
     /// Read and compare without writing
     #[arg(long)]
     dry_run: bool,
 }
 
 impl ParliamentTranscriptsCmd {
+    /// Read each held sitting's transcript from Parliament's PDF, and with
+    /// `--add-missing` add the sittings only Parliament lists. Exits non-zero
+    /// if either step fails.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
         let scraper = msingi::parliament::ParliamentScraper::new().unwrap_or_else(|e| {
             log::error!("parliament-transcripts: could not build the scraper: {e}");
             process::exit(1);
         });
+        let skip: std::collections::HashSet<String> = match &self.skip {
+            None => Default::default(),
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect(),
+                Err(e) => {
+                    log::error!(
+                        "parliament-transcripts: could not read {}: {e}",
+                        path.display()
+                    );
+                    process::exit(1);
+                }
+            },
+        };
         let mut failed = false;
         match pipeline
-            .ingest_parliament_transcripts(&scraper, &self.parliament)
+            .ingest_parliament_transcripts(&scraper, &self.parliament, self.reparse, &skip)
             .await
         {
             Ok(stats) => log::info!("parliament-transcripts: {stats}"),
@@ -132,6 +327,8 @@ struct ReextractCmd {
 }
 
 impl ReextractCmd {
+    /// Rebuild speakers, bill mentions and topics from the stored transcripts,
+    /// fetching nothing. Exits non-zero on failure.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
         match pipeline
             .reextract_sittings(self.start_date, self.end_date)
@@ -163,6 +360,12 @@ struct ParliamentSourcesCmd {
     /// Write the full report as JSON to this file
     #[arg(long)]
     report: Option<std::path::PathBuf>,
+
+    /// When several held sittings fit a PDF and Parliament lists only that
+    /// PDF for their House, day and session, fold them into one and attach
+    /// it. Deletes the copies: dry-run first. Off on the scheduled runs.
+    #[arg(long)]
+    fold_copies: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -172,6 +375,8 @@ enum HouseArg {
 }
 
 impl ParliamentSourcesCmd {
+    /// Attach Parliament's listed Hansard PDFs to the sittings they record,
+    /// recording the run either way. Exits non-zero if the crawl fails.
     async fn run(&self, store: &PostgresStore) {
         use msingi::House;
         use msingi_ingest::parliament_sources::{PARLIAMENT_SOURCE_KEY, attach_parliament_pdfs};
@@ -202,46 +407,55 @@ impl ParliamentSourcesCmd {
                 process::exit(1);
             });
 
-        let report =
-            match attach_parliament_pdfs(scraper, store, &self.parliament, &houses, self.dry_run)
-                .await
-            {
-                Ok(report) => report,
-                Err(error) => {
-                    log::error!("parliament-sources failed: {error}");
-                    let completion = IngestionRunCompletion {
-                        status: IngestionRunStatus::Failed,
-                        discovered: 0,
-                        processed: 0,
-                        succeeded: 0,
-                        skipped: 0,
-                        failed: 0,
-                        error_message: Some(error.to_string()),
-                        error_metadata: serde_json::json!({}),
-                    };
-                    if let Err(e) = store.finish_ingestion_run(run_id, &completion).await {
-                        log::error!("parliament-sources: could not finish the run: {e}");
-                    }
-                    process::exit(1);
+        let report = match attach_parliament_pdfs(
+            scraper,
+            store,
+            &self.parliament,
+            &houses,
+            self.dry_run,
+            self.fold_copies,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(error) => {
+                log::error!("parliament-sources failed: {error}");
+                let completion = IngestionRunCompletion {
+                    status: IngestionRunStatus::Failed,
+                    discovered: 0,
+                    processed: 0,
+                    succeeded: 0,
+                    skipped: 0,
+                    failed: 0,
+                    error_message: Some(error.to_string()),
+                    error_metadata: serde_json::json!({}),
+                };
+                if let Err(e) = store.finish_ingestion_run(run_id, &completion).await {
+                    log::error!("parliament-sources: could not finish the run: {e}");
                 }
-            };
+                process::exit(1);
+            }
+        };
 
         log::info!(
-            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} session conflicts, {} cover errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed",
+            "parliament-sources: {} listed; attached {} now ({:?}) and {} before; {} unmatched, {} ambiguous, {} folded, {} session conflicts, {} cover errors, {} write errors, {} skipped rows; {} held day(s) Parliament does not list; videos: {} set, {} already, {} differ, {} unconfirmed, {} write errors",
             report.listed,
             report.attached_total(),
             report.attached,
             report.already_attached,
             report.unmatched.len(),
             report.ambiguous.len(),
+            report.folded.len(),
             report.session_conflicts.len(),
             report.cover_errors.len(),
+            report.store_errors.len(),
             report.skipped_rows.len(),
             report.only_held_days.len(),
             report.videos_set,
             report.videos_already,
             report.videos_differ.len(),
             report.videos_unconfirmed.len(),
+            report.video_errors.len(),
         );
         if let Some(path) = &self.report {
             match serde_json::to_vec_pretty(&report) {
@@ -465,6 +679,8 @@ impl EnrichCmd {
         }
     }
 
+    /// The per-target wall-clock budget, when one is set: past it the batch
+    /// loop stops and the next run picks up the backlog.
     fn time_budget(&self) -> Option<std::time::Duration> {
         self.time_budget_mins
             .map(|mins| std::time::Duration::from_secs(mins * 60))
@@ -507,6 +723,8 @@ impl EnrichCmd {
         summarizer
     }
 
+    /// Run one enrich target. Exits non-zero when a target reports a failing
+    /// provider or database, so a broken run is not green.
     async fn run(&self, pipeline: &IngestPipeline<PostgresStore>) {
         let store = pipeline.store();
         let summarizer = pipeline.summarizer.as_deref().unwrap_or_else(|| {
@@ -556,6 +774,8 @@ impl EnrichCmd {
         }
     }
 
+    /// Summarize each bill's appearance in a sitting — the debate, arguments
+    /// and outcome — into `bill_mentions.summary`.
     async fn run_bill_mentions(
         &self,
         store: &PostgresStore,
@@ -623,6 +843,8 @@ impl EnrichCmd {
         log::info!("bill-mentions complete: {total} summaries written");
     }
 
+    /// Summarize each bill's whole journey across sittings into `bills.summary`,
+    /// from its mentions' stages and earlier summaries.
     async fn run_bill_journeys(
         &self,
         store: &PostgresStore,
@@ -685,6 +907,8 @@ impl EnrichCmd {
         log::info!("bill-journeys complete: {total} summaries written");
     }
 
+    /// Summarize one speaker's contributions to a bill debate into
+    /// `bill_mention_speakers.summary`.
     async fn run_bill_speakers(
         &self,
         store: &PostgresStore,
@@ -758,6 +982,8 @@ impl EnrichCmd {
         log::info!("bill-speakers complete: {total} summaries written");
     }
 
+    /// Summarize each topic's appearance in a sitting, all speakers together,
+    /// into `topics.summary`.
     async fn run_topics(
         &self,
         store: &PostgresStore,
@@ -820,6 +1046,8 @@ impl EnrichCmd {
         log::info!("topics complete: {total} summaries written");
     }
 
+    /// Summarize one speaker's contributions to a topic into
+    /// `topic_speakers.summary`.
     async fn run_topic_speakers(
         &self,
         store: &PostgresStore,
@@ -939,25 +1167,6 @@ impl EnrichCmd {
             }
         );
 
-        // The channel scrape is only needed for sittings still missing
-        // their stream link; transcript fetches and alignment reuse the
-        // stored URL.
-        let mut index = std::collections::HashMap::new();
-        if pending.iter().any(|sitting| sitting.needs_link) {
-            log::info!("youtube: scraping the parliament channel's archived streams");
-            match youtube::stream::scrape_channel(&client).await {
-                Ok(streams) => {
-                    log::info!("youtube: {} archived streams scraped", streams.len());
-                    index = youtube::matcher::index_streams(&streams);
-                    log::info!("youtube: {} streams matched to sitting keys", index.len());
-                }
-                Err(error) => {
-                    log::error!("youtube: channel scrape failed: {error}");
-                    metrics.counter("youtube_failures", 1, &[("stage", "channel_scrape")]);
-                }
-            }
-        }
-
         let mut linked = 0u64;
         let mut transcripts = 0u64;
         let mut aligned = 0u64;
@@ -970,34 +1179,38 @@ impl EnrichCmd {
         let mut consecutive_failures = 0u32;
         const FAILURE_BREAK: u32 = 10;
         for sitting in &pending {
-            let Some(key) = youtube::matcher::SittingKey::from_row(
-                &sitting.house,
-                sitting.date,
-                &sitting.session_type,
-            ) else {
+            let Some(key) =
+                youtube::SittingKey::from_row(&sitting.house, sitting.date, &sitting.session_type)
+            else {
                 no_match += 1;
                 continue;
             };
 
-            // Resolve the stream URL: match and gate when the link is
-            // missing, otherwise the stored URL.
+            // Resolve the stream URL: confirm the listing's video when the
+            // link is missing, otherwise use the stored URL.
             let watch_url: String = if sitting.needs_link {
-                let Some(stream) = index.get(&key) else {
+                let Some(video_id) = sitting
+                    .listed_youtube_url
+                    .as_deref()
+                    .and_then(msingi_ingest::parliament_sources::youtube_video_id)
+                else {
                     no_match += 1;
                     continue;
                 };
-                // Deterministic gate: the title match only proposed this
-                // candidate. Store the link only if the stream's exact
-                // live start timestamp agrees with the sitting's date and
+                let listed_url = format!("https://www.youtube.com/watch?v={video_id}");
+                // Deterministic gate: Parliament's listing proposed this
+                // video but its title did not clearly name the sitting.
+                // Store the link only if the stream's exact live start
+                // timestamp agrees with the sitting's date and
                 // morning/afternoon session (East Africa Time, UTC+3).
                 // YouTube rate-limits aggressive scraping with bot walls, so
                 // space the watch-page fetches and cool down after failures.
                 tokio::time::sleep(YOUTUBE_REQUEST_SPACING).await;
-                let watch_result = youtube::watch::live_broadcast_start(&client, &stream.video_id)
+                let watch_result = youtube::watch::live_broadcast_start(&client, &video_id)
                     .await
                     .inspect_err(|e| {
                         failed += 1;
-                        log::warn!("youtube: watch page failed for {}: {e}", stream.video_id);
+                        log::warn!("youtube: watch page failed for {video_id}: {e}");
                     });
                 if watch_result.is_err() {
                     consecutive_failures += 1;
@@ -1025,11 +1238,11 @@ impl EnrichCmd {
                 };
                 if eat.date_naive() != key.date || started_session != key.session_type {
                     log::warn!(
-                        "youtube: skipping {} {} — title matched but the stream started {} EAT ({})",
+                        "youtube: skipping {} {}: the listing's stream started {} EAT ({})",
                         key.date,
                         key.session_type,
                         eat.format("%Y-%m-%d %H:%M"),
-                        stream.watch_url()
+                        listed_url
                     );
                     unverified += 1;
                     continue;
@@ -1039,9 +1252,9 @@ impl EnrichCmd {
                     key.date,
                     key.house,
                     key.session_type,
-                    stream.watch_url()
+                    listed_url
                 );
-                stream.watch_url()
+                listed_url
             } else if let Some(url) = &sitting.youtube_url {
                 url.clone()
             } else {
@@ -1193,6 +1406,8 @@ impl EnrichCmd {
         );
     }
 
+    /// Summarize a whole sitting into `sittings.generated_summary`. Full
+    /// transcripts are large, so concurrency is capped at 2.
     async fn run_sittings(
         &self,
         store: &PostgresStore,
@@ -1412,7 +1627,19 @@ impl EnrichCmd {
                         news::feed_page_url(feed, page)
                     };
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    let parsed = match fetch_text(&client, &url).await {
+                    // A feed's first page gets one retry: a CDN once answered
+                    // Nation's working feed with a 404, and the feed only
+                    // holds its latest 25 stories, so a missed run can lose
+                    // some. A failed older page just ends the walk.
+                    let fetched = match fetch_text(&client, &url).await {
+                        Err(error) if page == 1 => {
+                            log::info!("news-feeds: {} {url}: {error}, retrying", outlet.name);
+                            tokio::time::sleep(FEED_RETRY_DELAY).await;
+                            fetch_text(&client, &url).await
+                        }
+                        fetched => fetched,
+                    };
+                    let parsed = match fetched {
                         Ok(xml) => news::parse_feed(&xml, outlet.name)
                             .map_err(|e| format!("unreadable feed: {e}")),
                         Err(error) => Err(error),
@@ -1693,6 +1920,9 @@ fn news_client() -> reqwest::Client {
 }
 
 /// GET a page as text, treating any non-success status as an error.
+/// How long to wait before retrying a feed whose first page failed.
+const FEED_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
     let response = client.get(url).send().await.map_err(|e| e.to_string())?;
     let status = response.status();
@@ -1702,8 +1932,58 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
     response.text().await.map_err(|e| e.to_string())
 }
 
+/// Parse a `YYYY-MM-DD` flag value, naming the expected shape on failure.
 fn parse_date(s: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| format!("expected YYYY-MM-DD, got '{s}'"))
+}
+
+/// Parse the flags, connect and migrate, then run the subcommand.
+fn parse_size_limit(value: &str) -> Result<Option<u64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("expected megabytes, got {value:?}"))
+}
+
+/// Stop with a clear message when the database refuses writes, and warn as
+/// it nears its plan's disk limit (#179). Inside GitHub Actions the message
+/// is also an annotation on the run.
+async fn check_storage(store: &PostgresStore, limit_mb: Option<u64>) {
+    let health = match store.storage_health().await {
+        Ok(health) => health,
+        Err(e) => {
+            log::warn!("Could not read the database's size: {e}");
+            return;
+        }
+    };
+    let in_actions = std::env::var_os("GITHUB_ACTIONS").is_some();
+    match health.verdict(limit_mb) {
+        StorageVerdict::Ok => {}
+        StorageVerdict::NearLimit { size_mb, limit_mb } => {
+            let message = format!(
+                "The database is {size_mb} MB, {}% of its {limit_mb} MB limit. Writes stop when it is full.",
+                size_mb * 100 / limit_mb
+            );
+            log::warn!("{message}");
+            if in_actions {
+                println!("::warning title=Database nearly full::{message}");
+            }
+        }
+        StorageVerdict::ReadOnly { size_mb } => {
+            let message = format!(
+                "The database is read-only (default_transaction_read_only = on) at {size_mb} MB. Supabase does this when a project outgrows its plan's disk; free space or upgrade the plan before running the pipeline."
+            );
+            log::error!("{message}");
+            if in_actions {
+                println!("::error title=Database is read-only::{message}");
+            }
+            process::exit(1);
+        }
+    }
 }
 
 #[tokio::main]
@@ -1720,6 +2000,13 @@ async fn main() {
             log::error!("DB connect failed: {e}");
             process::exit(1);
         });
+
+    let size_limit_mb = parse_size_limit(cli.db_size_limit_mb.as_deref().unwrap_or_default())
+        .unwrap_or_else(|e| {
+            log::error!("Invalid --db-size-limit-mb: {e}");
+            process::exit(1);
+        });
+    check_storage(&store, size_limit_mb).await;
 
     store.migrate().await.unwrap_or_else(|e| {
         log::error!("Migration failed: {e}");
@@ -1771,6 +2058,9 @@ async fn main() {
             cmd.run(&pipeline).await;
         }
         Command::ParliamentSources(cmd) => cmd.run(&store).await,
+        Command::MergeJointSittings(cmd) => cmd.run(&store).await,
+        Command::FixSessions(cmd) => cmd.run(&store).await,
+        Command::FixBills(cmd) => cmd.run(&store).await,
         Command::ParliamentTranscripts(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)

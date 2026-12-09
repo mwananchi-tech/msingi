@@ -43,10 +43,11 @@ pub(in crate::parliament) const MIN_PAGE_SIZE: u32 = 5;
 pub(in crate::parliament) const REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(90);
 
-/// The repository site for a House.
+/// The repository site for a House. Joint sittings' reports are kept in the
+/// National Assembly's repository.
 pub(in crate::parliament) fn repository_host(house: House) -> &'static str {
     match house {
-        House::NationalAssembly => "https://hansardna.parliament.go.ke",
+        House::NationalAssembly | House::Joint => "https://hansardna.parliament.go.ke",
         House::Senate => "https://hansardsn.parliament.go.ke",
     }
 }

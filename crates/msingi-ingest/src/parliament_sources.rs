@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use chrono::{NaiveDate, NaiveTime, Timelike};
+use chrono::{NaiveDate, NaiveTime};
 use msingi::dates::month_number;
 use msingi::source::HansardPdfSource;
 use msingi::{House, ParliamentHansardListing, SkippedHansardRow};
@@ -43,6 +43,11 @@ pub struct HeldSitting {
     pub session_type: Option<String>,
     pub pdf_url: Option<String>,
     pub youtube_url: Option<String>,
+    /// When the transcript says the House met, if it says.
+    pub start_time: Option<NaiveTime>,
+    /// The day the transcript itself records. mzalendo now and then files a
+    /// sitting under the next day.
+    pub recorded_date: Option<NaiveDate>,
 }
 
 /// What the session of a listed PDF is known from.
@@ -64,6 +69,10 @@ pub enum MatchBasis {
     CoverSession,
     /// The only sitting held that day, with no session to contradict it.
     OnlySitting,
+    /// Several held sittings had the PDF's session, and Parliament lists
+    /// only this PDF for it: they were copies or fragments of one sitting,
+    /// folded into one before attaching (`--fold-copies`, #202).
+    FoldedCopies,
 }
 
 impl MatchBasis {
@@ -73,6 +82,7 @@ impl MatchBasis {
             Self::FileNameSession => "file_name_session",
             Self::CoverSession => "cover_session",
             Self::OnlySitting => "only_sitting",
+            Self::FoldedCopies => "folded_copies",
         }
     }
 }
@@ -177,13 +187,44 @@ pub fn match_listing(
     }
 }
 
+/// Whether `listing` is the only PDF Parliament lists for its House and day
+/// with `session`, counting PDFs whose file name gives no session as
+/// possibly that session. Only then are several held sittings with that
+/// session copies of the one sitting it records: a day with a special
+/// sitting lists two PDFs.
+fn sole_listing(
+    listings: &[ParliamentHansardListing],
+    listing: &ParliamentHansardListing,
+    session: &str,
+) -> bool {
+    listings
+        .iter()
+        .filter(|other| other.house == listing.house && other.date == listing.date)
+        .filter(|other| other.session_type.as_deref().is_none_or(|s| s == session))
+        .count()
+        == 1
+}
+
+/// Whether every one of `copies` says it met in `session` on `date`. A label
+/// alone is not enough: mzalendo labels the National Assembly's 9.30 a.m.
+/// sittings "Afternoon Sitting", and folding on that label would fold the
+/// morning into the afternoon. It also files a sitting under the next day
+/// now and then (31 July 2024's afternoon under 1 August). A sitting with no
+/// start time, one too early to be real, or one recording another day keeps
+/// the group apart.
+fn all_met_in(copies: &[&HeldSitting], session: &str, date: NaiveDate) -> bool {
+    copies.iter().all(|copy| {
+        copy.recorded_date == Some(date)
+            && copy.start_time.is_some_and(|time| {
+                time >= crate::sessions::EARLIEST_SITTING
+                    && session_from_start_time(time) == session
+            })
+    })
+}
+
 /// The session a sitting that met at `time` is filed under.
 pub fn session_from_start_time(time: NaiveTime) -> &'static str {
-    match time.hour() {
-        0..12 => "Morning Sitting",
-        12..17 => "Afternoon Sitting",
-        _ => "Evening Sitting",
-    }
+    msingi::hansard_pdf::session_from_start_time(time)
 }
 
 /// A held session in canonical form. Sources label sessions loosely
@@ -275,6 +316,11 @@ pub enum VideoTitle {
 /// first date in it, in either order ("NOVEMBER 05, 2026", "3rd NOVEMBER
 /// 2026", "Wednesday 18th February 2026"). Weekdays and sessions are left
 /// out: the channel's titles drop them as often as not.
+///
+/// A joint sitting's video is titled for the occasion as often as for a
+/// House: "JOINT SITTING OF THE PARLIAMENT OF KENYA", "STATE OF THE NATION
+/// ADDRESS", or a House's proceedings with "JOINT SITTING" added. Its date
+/// alone confirms it, whichever House the title names, if any.
 pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoTitle {
     static MONTH_DAY_YEAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -290,12 +336,15 @@ pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoT
     });
     let upper = title.to_uppercase();
     let named_house = if upper.contains("NATIONAL ASSEMBLY") {
-        House::NationalAssembly
+        Some(House::NationalAssembly)
     } else if upper.contains("SENATE") {
-        House::Senate
+        Some(House::Senate)
     } else {
-        return VideoTitle::Unclear;
+        None
     };
+    if named_house.is_none() && house != House::Joint {
+        return VideoTitle::Unclear;
+    }
     let month_day = MONTH_DAY_YEAR.captures(title).and_then(|c| {
         let at = c.get(0)?.start();
         let date =
@@ -311,7 +360,8 @@ pub fn title_names_sitting(title: &str, house: House, date: NaiveDate) -> VideoT
     let Some((_, named_date)) = [month_day, day_month].into_iter().flatten().min() else {
         return VideoTitle::Unclear;
     };
-    if named_house == house && named_date == date {
+    let house_matches = house == House::Joint || named_house == Some(house);
+    if house_matches && named_date == date {
         VideoTitle::Names
     } else {
         VideoTitle::NamesAnother
@@ -413,8 +463,17 @@ pub struct ParliamentSourcesReport {
     pub already_attached: u64,
     pub unmatched: Vec<ReportRow>,
     pub ambiguous: Vec<ReportRow>,
+    /// Ambiguous PDFs whose sittings were folded into one and the PDF
+    /// attached to it (`--fold-copies`). A dry run lists them unfolded.
+    pub folded: Vec<ReportRow>,
     pub session_conflicts: Vec<ReportRow>,
     pub cover_errors: Vec<ReportRow>,
+    /// PDFs that matched a sitting but could not be attached because the
+    /// write failed (a dropped pooled connection, say). A rerun attaches
+    /// them; one failure no longer stops the rest.
+    pub store_errors: Vec<ReportRow>,
+    /// Listed videos that were confirmed but could not be written.
+    pub video_errors: Vec<ReportRow>,
     /// PDFs whose first page dates the sitting differently from the file
     /// name. The first page's date was used.
     pub cover_dates_differ: Vec<ReportRow>,
@@ -443,13 +502,14 @@ impl ParliamentSourcesReport {
     /// (now or before), failed (its cover could not be read) or skipped.
     pub fn completion(&self) -> IngestionRunCompletion {
         let succeeded = self.attached_total() + self.already_attached;
-        let failed = self.cover_errors.len() as u64;
+        let failed = (self.cover_errors.len() + self.store_errors.len()) as u64;
         let skipped = self.listed - succeeded - failed;
         let left_out = self.unmatched.len()
             + self.ambiguous.len()
             + self.session_conflicts.len()
-            + self.cover_errors.len();
-        let status = if left_out == 0 {
+            + self.cover_errors.len()
+            + self.store_errors.len();
+        let status = if left_out == 0 && self.video_errors.is_empty() {
             IngestionRunStatus::Succeeded
         } else {
             IngestionRunStatus::Partial
@@ -461,14 +521,20 @@ impl ParliamentSourcesReport {
             succeeded,
             skipped,
             failed,
-            error_message: (left_out > 0)
-                .then(|| format!("{left_out} Parliament PDF(s) were not attached to a sitting")),
-            error_metadata: if left_out > 0 {
+            error_message: (left_out > 0 || !self.video_errors.is_empty()).then(|| {
+                format!(
+                    "{left_out} Parliament PDF(s) were not attached to a sitting, {} video(s) not written",
+                    self.video_errors.len()
+                )
+            }),
+            error_metadata: if left_out > 0 || !self.video_errors.is_empty() {
                 serde_json::json!({
                     "unmatched": self.unmatched,
                     "ambiguous": self.ambiguous,
                     "session_conflicts": self.session_conflicts,
                     "cover_errors": self.cover_errors,
+                    "store_errors": self.store_errors,
+                    "video_errors": self.video_errors,
                     "cover_dates_differ": self.cover_dates_differ,
                     "videos_differ": self.videos_differ,
                     "videos_unconfirmed": self.videos_unconfirmed,
@@ -489,15 +555,26 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
     parliament: &str,
     houses: &[House],
     dry_run: bool,
+    fold_copies: bool,
 ) -> Result<ParliamentSourcesReport> {
     let held = store.held_sittings(parliament).await?;
     let mut attached_before = store.parliament_pdf_sittings().await?;
     let mut by_day: HashMap<(House, NaiveDate), Vec<&HeldSitting>> = HashMap::new();
     for sitting in &held {
-        by_day
-            .entry((sitting.house, sitting.date))
-            .or_default()
-            .push(sitting);
+        // Each House lists a joint sitting of both on its own listing, and a
+        // joint cover names neither: a joint sitting is a candidate under
+        // either House, and under Joint.
+        let houses: &[House] = if sitting.house == House::Joint {
+            &[House::Joint, House::NationalAssembly, House::Senate]
+        } else {
+            std::slice::from_ref(&sitting.house)
+        };
+        for house in houses {
+            by_day
+                .entry((*house, sitting.date))
+                .or_default()
+                .push(sitting);
+        }
     }
 
     let mut videos: HashMap<Uuid, Option<String>> =
@@ -526,6 +603,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
         listings.iter().map(|l| (l.house, l.date)).collect();
 
     let mut covers_read = 0u32;
+    let mut folded_away: HashSet<Uuid> = HashSet::new();
     for listing in &listings {
         let identity = SittingSourceIdentity::parliament_pdf(&listing.pdf_url);
         if let Some(&sitting_id) = identity
@@ -543,17 +621,38 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                 listing,
                 dry_run,
             )
-            .await?;
+            .await;
             continue;
         }
 
-        let day = |house, date| by_day.get(&(house, date)).cloned().unwrap_or_default();
+        let day = |house: House, date| -> Vec<&HeldSitting> {
+            // A joint cover could be any sitting held that day until its
+            // copies are merged into one joint sitting: look at every House,
+            // so several copies come out ambiguous rather than unmatched.
+            let houses: &[House] = if house == House::Joint {
+                &[House::Joint, House::NationalAssembly, House::Senate]
+            } else {
+                std::slice::from_ref(&house)
+            };
+            let mut found: Vec<&HeldSitting> = Vec::new();
+            for house in houses {
+                for sitting in by_day.get(&(*house, date)).into_iter().flatten() {
+                    if !folded_away.contains(&sitting.id)
+                        && !found.iter().any(|seen| seen.id == sitting.id)
+                    {
+                        found.push(sitting);
+                    }
+                }
+            }
+            found
+        };
         let session = listing
             .session_type
             .as_deref()
             .map(|s| (s, SessionSource::FileName));
         let mut outcome =
             match_listing(&listing.pdf_url, session, &day(listing.house, listing.date));
+        let mut matched_session = listing.session_type.clone();
         let mut cover_date = None;
         // A file name's session that no held sitting has may be the file
         // name's mistake: the first page says when the House really met.
@@ -573,7 +672,9 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                     continue;
                 }
             };
-            if (cover.house, cover.date) != (listing.house, listing.date) {
+            if cover.date != listing.date
+                || (cover.house != listing.house && cover.house != House::Joint)
+            {
                 report.cover_dates_differ.push(
                     ReportRow::new(listing)
                         .with_detail(format!("first page: {} {}", cover.house, cover.date)),
@@ -581,6 +682,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                 cover_date = Some(cover.date);
             }
             let session = cover.start_time.map(session_from_start_time);
+            matched_session = session.map(str::to_owned);
             if file_name_conflict && session.is_none() {
                 // Nothing new to go on; keep the conflict.
             } else {
@@ -597,6 +699,56 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
             }
         }
 
+        if fold_copies
+            && let MatchOutcome::Ambiguous { sitting_ids } = &outcome
+            && let Some(session) = matched_session.as_deref()
+            && sole_listing(&listings, listing, session)
+            && let copies = day(listing.house, listing.date)
+                .into_iter()
+                .filter(|s| sitting_ids.contains(&s.id))
+                .collect::<Vec<_>>()
+            && all_met_in(&copies, session, listing.date)
+        {
+            let mut copies = copies;
+            // Keep the copy with a video: its captions and timestamps are
+            // tied to its sections. The transcript is Parliament's either way.
+            copies.sort_by_key(|s| (s.youtube_url.is_none(), s.id));
+            let survivor = copies[0].id;
+            let duplicates: Vec<Uuid> = copies[1..].iter().map(|s| s.id).collect();
+            let row = ReportRow::new(listing).with_detail(format!(
+                "{survivor} keeps, folds in {}",
+                duplicates
+                    .iter()
+                    .map(Uuid::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if dry_run {
+                report.folded.push(row);
+                report.ambiguous.push(
+                    ReportRow::new(listing)
+                        .with_detail(format!("{} sittings fit", sitting_ids.len())),
+                );
+                continue;
+            }
+            if let Err(error) = store.fold_sittings_into(survivor, &duplicates).await {
+                log::warn!(
+                    "parliament-sources: could not fold the copies for {}: {error}",
+                    listing.file_name
+                );
+                report
+                    .store_errors
+                    .push(ReportRow::new(listing).with_detail(error.to_string()));
+                continue;
+            }
+            folded_away.extend(duplicates.iter().copied());
+            report.folded.push(row);
+            outcome = MatchOutcome::Matched {
+                sitting_id: survivor,
+                basis: MatchBasis::FoldedCopies,
+            };
+        }
+
         match outcome {
             MatchOutcome::Matched { sitting_id, basis } => {
                 if !dry_run {
@@ -608,9 +760,19 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                         "youtube_url": listing.youtube_url,
                         "match": basis.as_str(),
                     });
-                    store
+                    if let Err(error) = store
                         .attach_parliament_pdf(sitting_id, &listing.pdf_url, &metadata)
-                        .await?;
+                        .await
+                    {
+                        log::warn!(
+                            "parliament-sources: could not attach {}: {error}",
+                            listing.file_name
+                        );
+                        report
+                            .store_errors
+                            .push(ReportRow::new(listing).with_detail(error.to_string()));
+                        continue;
+                    }
                 }
                 if let Some(key) = identity.external_key {
                     attached_before.insert(key, sitting_id);
@@ -625,7 +787,7 @@ pub async fn attach_parliament_pdfs<S: HansardPdfSource + ?Sized>(
                     listing,
                     dry_run,
                 )
-                .await?;
+                .await;
             }
             MatchOutcome::Unmatched => {
                 let mut row = ReportRow::new(listing);
@@ -671,19 +833,19 @@ async fn record_video(
     sitting_id: Uuid,
     listing: &ParliamentHansardListing,
     dry_run: bool,
-) -> Result<()> {
+) {
     let Some(listed) = listing
         .youtube_url
         .as_deref()
         .and_then(canonical_youtube_url)
     else {
-        return Ok(());
+        return;
     };
     let Some((house, date)) = sitting_days.get(&sitting_id).copied() else {
-        return Ok(());
+        return;
     };
     let Some(held) = videos.get_mut(&sitting_id) else {
-        return Ok(());
+        return;
     };
     match held {
         None => {
@@ -693,8 +855,14 @@ async fn record_video(
                 .map(|t| title_names_sitting(t, house, date))
             {
                 Some(VideoTitle::Names) => {
-                    if !dry_run {
-                        store.set_sitting_youtube_url(sitting_id, &listed).await?;
+                    if !dry_run
+                        && let Err(error) = store.set_sitting_youtube_url(sitting_id, &listed).await
+                    {
+                        log::warn!("parliament-sources: could not set video {listed}: {error}");
+                        report
+                            .video_errors
+                            .push(ReportRow::new(listing).with_detail(error.to_string()));
+                        return;
                     }
                     *held = Some(listed);
                     report.videos_set += 1;
@@ -716,11 +884,51 @@ async fn record_video(
             .videos_differ
             .push(ReportRow::new(listing).with_detail(format!("held: {held}; listed: {listed}"))),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_write_is_a_failed_row_and_the_run_is_partial() {
+        let row = ReportRow::new(&ParliamentHansardListing {
+            house: House::Senate,
+            parliament: "13th-parliament".into(),
+            date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            session_type: Some("Afternoon Sitting".into()),
+            pdf_url: "https://www.parliament.go.ke/sites/default/files/2026-11/x.pdf".into(),
+            file_name: "x".into(),
+            youtube_url: None,
+        });
+        let mut report = ParliamentSourcesReport {
+            parliament: "13th-parliament".into(),
+            listed: 3,
+            already_attached: 1,
+            ..Default::default()
+        };
+        report.attached.insert("only_sitting", 1);
+        report.store_errors.push(row.clone());
+        let completion = report.completion();
+        assert_eq!(completion.succeeded, 2);
+        assert_eq!(completion.failed, 1);
+        assert_eq!(completion.skipped, 0);
+        assert_eq!(completion.status, IngestionRunStatus::Partial);
+        assert!(completion.validate().is_ok());
+
+        // A video that could not be written leaves the PDF attached but
+        // still makes the run partial.
+        let mut report = ParliamentSourcesReport {
+            parliament: "13th-parliament".into(),
+            listed: 1,
+            ..Default::default()
+        };
+        report.attached.insert("only_sitting", 1);
+        report.video_errors.push(row);
+        let completion = report.completion();
+        assert_eq!(completion.failed, 0);
+        assert_eq!(completion.status, IngestionRunStatus::Partial);
+        assert!(completion.validate().is_ok());
+    }
     use super::*;
 
     const PDF: &str = "https://www.parliament.go.ke/sites/default/files/2026-11/The%20Hansard%20-%20Wednesday%2C%2025%20November%202026%20%28A%29.pdf";
@@ -733,6 +941,8 @@ mod tests {
             session_type: session.map(str::to_owned),
             pdf_url: None,
             youtube_url: None,
+            start_time: None,
+            recorded_date: NaiveDate::from_ymd_opt(2026, 11, 25),
         }
     }
 
@@ -820,6 +1030,75 @@ mod tests {
                 held: vec![Some("Afternoon Sitting".to_owned())],
             }
         );
+    }
+
+    fn listed(
+        house: House,
+        day: u32,
+        session: Option<&str>,
+        name: &str,
+    ) -> ParliamentHansardListing {
+        ParliamentHansardListing {
+            house,
+            parliament: "13th-parliament".to_owned(),
+            date: NaiveDate::from_ymd_opt(2025, 6, day).unwrap(),
+            session_type: session.map(str::to_owned),
+            pdf_url: format!("https://parliament.go.ke/{name}.pdf"),
+            file_name: name.to_owned(),
+            youtube_url: None,
+        }
+    }
+
+    #[test]
+    fn copies_fold_only_under_the_days_sole_pdf_for_their_session() {
+        const PM: &str = "Afternoon Sitting";
+        let listings = [
+            listed(
+                House::NationalAssembly,
+                18,
+                Some("Morning Sitting"),
+                "18 June (A)",
+            ),
+            listed(House::NationalAssembly, 18, Some(PM), "18 June (P)"),
+            // The Senate listed the same 2.30 p.m. sitting twice.
+            listed(House::Senate, 11, None, "Wednesday 11th June at 2.30 p.m."),
+            listed(
+                House::Senate,
+                11,
+                None,
+                "Senate Meeting - Wednesday 11th June at 2.30 p.m.",
+            ),
+        ];
+        // Another session's PDF that day does not count against it.
+        assert!(sole_listing(&listings, &listings[1], PM));
+        // Two PDFs that may both be the afternoon: nothing is folded.
+        assert!(!sole_listing(&listings, &listings[2], PM));
+    }
+
+    #[test]
+    fn copies_fold_only_when_each_says_it_met_in_the_session() {
+        const PM: &str = "Afternoon Sitting";
+        let met = |n, h, m| HeldSitting {
+            start_time: NaiveTime::from_hms_opt(h, m, 0),
+            ..sitting(n, Some(PM))
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        assert!(all_met_in(&[&met(1, 14, 30), &met(2, 14, 30)], PM, day));
+        // A 9.30 a.m. sitting labelled "Afternoon" by mzalendo.
+        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 9, 30)], PM, day));
+        // A misread start, or none at all.
+        assert!(!all_met_in(&[&met(1, 14, 30), &met(2, 7, 50)], PM, day));
+        assert!(!all_met_in(
+            &[&met(1, 14, 30), &sitting(2, Some(PM))],
+            PM,
+            day
+        ));
+        // The day before's afternoon, filed under this day.
+        let filed_late = HeldSitting {
+            recorded_date: day.pred_opt(),
+            ..met(2, 14, 30)
+        };
+        assert!(!all_met_in(&[&met(1, 14, 30), &filed_late], PM, day));
     }
 
     #[test]
@@ -952,6 +1231,63 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    #[test]
+    fn a_joint_sittings_video_is_confirmed_by_its_date() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        // The titles Parliament's channel gave the 13th Parliament's joint
+        // sittings, each linked from the listing row of its Hansard.
+        for (title, date) in [
+            (
+                "JOINT SITTING OF THE PARLIAMENT OF KENYA , THURSDAY, SEPTEMBER 29, 2022 AT 2.30PM",
+                day(2022, 9, 29),
+            ),
+            (
+                "NATIONAL ASSEMBLY PROCEEDINGS, THURSDAY 9TH NOVEMBER 2023, JOINT SITTING OF PARLIAMENT",
+                day(2023, 11, 9),
+            ),
+            (
+                "\u{1d412}\u{1d413}\u{1d400}\u{1d413}\u{1d404} OF THE NATION ADDRESS 2024 | THURSDAY, 21ST NOVEMBER, 2024",
+                day(2024, 11, 21),
+            ),
+            (
+                "STATE OF THE NATION ADDRESS 20TH NOVEMBER, 2025",
+                day(2025, 11, 20),
+            ),
+        ] {
+            assert_eq!(
+                title_names_sitting(title, House::Joint, date),
+                VideoTitle::Names,
+                "{title}"
+            );
+        }
+        // Another day's video is still caught.
+        assert_eq!(
+            title_names_sitting(
+                "STATE OF THE NATION ADDRESS 20TH NOVEMBER, 2025",
+                House::Joint,
+                day(2024, 11, 21)
+            ),
+            VideoTitle::NamesAnother
+        );
+        assert_eq!(
+            title_names_sitting(
+                "State of the Nation highlights",
+                House::Joint,
+                day(2025, 11, 20)
+            ),
+            VideoTitle::Unclear
+        );
+        // A House's own sitting still needs its House named.
+        assert_eq!(
+            title_names_sitting(
+                "STATE OF THE NATION ADDRESS 20TH NOVEMBER, 2025",
+                House::NationalAssembly,
+                day(2025, 11, 20)
+            ),
+            VideoTitle::Unclear
+        );
     }
 
     #[test]

@@ -32,6 +32,8 @@ static TOPIC_SECTION_TYPES: &[&str] = &[
     "COMMUNICATION FROM THE CHAIR",
     "COMMUNICATIONS FROM THE CHAIR",
     "ADJOURNMENT",
+    // A joint sitting's address by the President.
+    "PRESIDENTIAL ADDRESS",
 ];
 
 /// A non-bill discussion topic extracted from a sitting (question, statement, motion, etc.).
@@ -96,7 +98,7 @@ fn tally_speakers<'a>(
 /// Extract questions, statements, and other non-bill discussion topics from a sitting.
 ///
 /// Only subsections with at least one non-noise contribution are returned.
-/// Bill-related subsections (title ends with BILL or ACT) are skipped: those
+/// Bill debates (title ends with BILL) are skipped: those
 /// are already captured by the bill extractor.
 pub fn extract_topics(sitting: &HansardSitting) -> Vec<ExtractedTopic> {
     let mut topics: Vec<ExtractedTopic> = Vec::new();
@@ -113,14 +115,13 @@ pub fn extract_topics(sitting: &HansardSitting) -> Vec<ExtractedTopic> {
                 continue;
             }
 
-            // Skip bill/act debates: handled by the bill extractor.
+            // Skip bill debates: handled by the bill extractor. A heading
+            // ending in "ACT" is a motion or statement under an Act, so it
+            // stays a topic.
             // Also skip Senate "Communication From The Chair" entries that announce bills
             // using the pattern "The X Bill (Senate/National Assembly Bills No. Y of YYYY)".
             let upper = title.to_uppercase();
-            if upper.ends_with("BILL")
-                || upper.ends_with(" ACT")
-                || RE_BILL_CITATION.is_match(title)
-            {
+            if upper.ends_with("BILL") || RE_BILL_CITATION.is_match(title) {
                 continue;
             }
 
@@ -158,5 +159,91 @@ mod tests {
             normalise_title("EFFECTS OF THE ONGOING US/ISRAEL-IRAN CONFLICT"),
             "Effects Of The Ongoing Us/israel-iran Conflict"
         );
+    }
+
+    #[test]
+    fn a_statement_under_an_act_is_a_topic_and_a_bill_is_not() {
+        let subsection = |title: &str| msingi::HansardSubsection {
+            title: title.into(),
+            contributions: vec![msingi::Contribution {
+                speaker_name: "Sen. Mumma".into(),
+                speaker_role: None,
+                speaker_url: None,
+                content: "I rise to seek a Statement.".into(),
+                procedural_notes: vec![],
+            }],
+        };
+        let sitting = HansardSitting {
+            house: msingi::House::Senate,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 3, 4).unwrap(),
+            url: "https://example.test/sitting".into(),
+            session_type: "Afternoon Sitting".into(),
+            sections: vec![msingi::HansardSection {
+                section_type: "STATEMENTS".into(),
+                subsections: vec![
+                    subsection("PROPOSAL TO AMEND THE CONSUMER PROTECTION ACT"),
+                    subsection("THE FINANCE BILL"),
+                ],
+                contributions: vec![],
+            }],
+            source: msingi::DataSource::Parliament,
+            day_of_week: None,
+            start_time: None,
+            end_time: None,
+            parliament_number: None,
+            session_number: None,
+            speaker_in_chair: None,
+            summary: None,
+            sentiment: None,
+            pdf_url: None,
+        };
+
+        let titles: Vec<String> = extract_topics(&sitting)
+            .into_iter()
+            .map(|topic| topic.title)
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["Proposal To Amend The Consumer Protection Act"]
+        );
+    }
+
+    #[test]
+    fn the_presidents_address_is_a_topic() {
+        let sitting = HansardSitting {
+            house: msingi::House::Joint,
+            date: chrono::NaiveDate::from_ymd_opt(2023, 11, 9).unwrap(),
+            url: "https://example.test/joint".into(),
+            session_type: "Afternoon Sitting".into(),
+            sections: vec![msingi::HansardSection {
+                section_type: "PRESIDENTIAL ADDRESS".into(),
+                subsections: vec![msingi::HansardSubsection {
+                    title: "ANNUAL PRESIDENTIAL ADDRESS TO PARLIAMENT".into(),
+                    contributions: vec![msingi::Contribution {
+                        speaker_name: "His Excellency the President (Hon. (Dr) William Ruto)"
+                            .into(),
+                        speaker_role: None,
+                        speaker_url: None,
+                        content: "Thank you very much, Hon. Members.".into(),
+                        procedural_notes: vec![],
+                    }],
+                }],
+                contributions: vec![],
+            }],
+            source: msingi::DataSource::Parliament,
+            day_of_week: None,
+            start_time: None,
+            end_time: None,
+            parliament_number: None,
+            session_number: None,
+            speaker_in_chair: None,
+            summary: None,
+            sentiment: None,
+            pdf_url: None,
+        };
+
+        let topics = extract_topics(&sitting);
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].title, "Annual Presidential Address To Parliament");
     }
 }

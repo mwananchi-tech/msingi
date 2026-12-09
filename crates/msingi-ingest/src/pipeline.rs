@@ -561,6 +561,8 @@ impl<S: DataStore> IngestPipeline<S> {
         &self,
         source: &T,
         parliament: &str,
+        reparse: bool,
+        skip: &std::collections::HashSet<String>,
     ) -> Result<ParliamentTranscriptStats>
     where
         T: msingi::source::TranscriptSource + ?Sized,
@@ -591,14 +593,37 @@ impl<S: DataStore> IngestPipeline<S> {
         };
         let mut stats = ParliamentTranscriptStats::default();
         for target in targets {
-            let held: HansardSitting = match serde_json::from_value(target.held) {
+            // Already read from Parliament's PDF: nothing to do, unless a
+            // parser fix asks for every PDF to be read again. A PDF in
+            // `skip` was read by a run that stopped part-way.
+            if (target.from_parliament && !reparse) || skip.contains(&target.pdf_url) {
+                stats.already += 1;
+                run.record_already_ingested();
+                continue;
+            }
+            let raw = match self.store.stored_sitting(target.sitting_id).await {
+                Ok(Some((_, raw))) => raw,
+                Ok(None) => {
+                    run.record_failure(
+                        &target.pdf_url,
+                        "read_stored",
+                        &"the sitting no longer holds a transcript",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    run.record_failure(&target.pdf_url, "read_stored", &error);
+                    continue;
+                }
+            };
+            let held: HansardSitting = match serde_json::from_value(raw) {
                 Ok(held) => held,
                 Err(error) => {
                     run.record_failure(&target.pdf_url, "parse_stored", &error);
                     continue;
                 }
             };
-            if held.source == DataSource::Parliament {
+            if held.source == DataSource::Parliament && !reparse {
                 stats.already += 1;
                 run.record_already_ingested();
                 continue;
@@ -610,7 +635,10 @@ impl<S: DataStore> IngestPipeline<S> {
                     continue;
                 }
             };
-            if sitting.house != held.house || sitting.date != held.date {
+            // A joint sitting held under one House (as mzalendo files it) is
+            // relabelled joint when Parliament's PDF says it is.
+            let house_agrees = sitting.house == held.house || sitting.house == msingi::House::Joint;
+            if !house_agrees || sitting.date != held.date {
                 let mismatch = format!(
                     "PDF records {} {}, the sitting is {} {}",
                     sitting.house, sitting.date, held.house, held.date
@@ -670,13 +698,20 @@ impl<S: DataStore> IngestPipeline<S> {
 
     /// Add the sittings only Parliament lists: a Hansard PDF on a House's
     /// listing, in the date range, for a House and day we hold no sitting
-    /// for. Each is read from the PDF, checked against the listing's House
-    /// and date, and stored as a new sitting whose identity is the PDF.
+    /// for, or for a session of a held day that we don't hold. Each is read
+    /// from the PDF, checked against the listing's House and date, and
+    /// stored as a new sitting whose identity is the PDF. A PDF dated before
+    /// `parliament`'s first sitting is never added.
     ///
-    /// Days we already hold are left to `parliament-sources`, which attaches
-    /// the PDF to the held sitting, so this never makes a second sitting for
-    /// a day. Run `parliament-sources` afterwards to give the new sittings
-    /// their videos.
+    /// A held session is left to `parliament-sources`, which attaches the
+    /// PDF to the held sitting. On a held day, a new session is added only
+    /// when the PDF's own start time gives it (mzalendo sometimes holds only
+    /// one of a day's sittings, #202), never on the file name alone. Run
+    /// `parliament-sources` afterwards to give the new sittings their videos.
+    ///
+    /// A joint sitting is listed by both Houses, each with its own PDF whose
+    /// cover says joint. It is taken from whichever listing comes first,
+    /// as one joint sitting, and the other House's PDF is then a held day.
     pub async fn add_parliament_sittings<T>(
         &self,
         source: &T,
@@ -700,8 +735,8 @@ impl<S: DataStore> IngestPipeline<S> {
                 }),
             )
             .await?;
-        let held = match self.store.held_sitting_days().await {
-            Ok(days) => days.into_iter().collect::<std::collections::HashSet<_>>(),
+        let mut held_sessions = match self.store.held_sitting_sessions().await {
+            Ok(rows) => rows.into_iter().collect::<std::collections::HashSet<_>>(),
             Err(error) => {
                 self.store
                     .finish_ingestion_run(run_id, &failed_before_discovery(&error.to_string()))
@@ -719,6 +754,14 @@ impl<S: DataStore> IngestPipeline<S> {
                     return Err(error);
                 }
             };
+        let mut held: std::collections::HashSet<(String, chrono::NaiveDate)> = held_sessions
+            .iter()
+            .map(|(house, date, _)| (house.clone(), *date))
+            .collect();
+        // Parliament's listing for a parliament also carries the previous
+        // one's last PDFs (the 13th's lists May and June 2022): never add a
+        // sitting from before the parliament began.
+        let start = start.max(msingi::dates::parliament_first_sitting(parliament));
         let mut run = RunAccumulator::default();
         let mut stats = NewParliamentSittings::default();
         for house in [msingi::House::NationalAssembly, msingi::House::Senate] {
@@ -742,7 +785,14 @@ impl<S: DataStore> IngestPipeline<S> {
                     run.record_already_ingested();
                     continue;
                 }
-                if held.contains(&(house.to_string(), listing.date)) {
+                // A held day is skipped unless the listing names a session we
+                // don't hold for it: mzalendo sometimes has only one of a
+                // day's sittings (#202).
+                if held.contains(&(house.to_string(), listing.date))
+                    && listing.session_type.as_ref().is_none_or(|session| {
+                        held_sessions.contains(&(house.to_string(), listing.date, session.clone()))
+                    })
+                {
                     stats.held_day += 1;
                     run.record_already_ingested();
                     continue;
@@ -754,7 +804,11 @@ impl<S: DataStore> IngestPipeline<S> {
                         continue;
                     }
                 };
-                if sitting.house != listing.house || sitting.date != listing.date {
+                // A joint sitting is listed under each House, so its PDF may
+                // name neither the listing's House nor any one House.
+                let house_matches =
+                    sitting.house == listing.house || sitting.house == msingi::House::Joint;
+                if !house_matches || sitting.date != listing.date {
                     let mismatch = format!(
                         "PDF records {} {}, the listing {} {}",
                         sitting.house, sitting.date, listing.house, listing.date
@@ -762,16 +816,49 @@ impl<S: DataStore> IngestPipeline<S> {
                     run.record_failure(&listing.pdf_url, "validate", &mismatch);
                     continue;
                 }
-                if let Some(session) = listing.session_type.as_deref() {
+                let day = (sitting.house.to_string(), sitting.date);
+                if sitting.house != listing.house && held.contains(&day) {
+                    // The other House's copy of a joint sitting already held
+                    // or added: `parliament-sources` attaches this PDF to it.
+                    stats.held_day += 1;
+                    run.record_already_ingested();
+                    continue;
+                }
+                // The PDF's start time decides the session; the listing's file
+                // name only fills in when the PDF gives none (#202).
+                if sitting.start_time.is_none()
+                    && let Some(session) = listing.session_type.as_deref()
+                {
                     sitting.session_type = session.to_owned();
                 }
+                // On a held day, a sitting is added only for a session its own
+                // start time gives and we don't hold: never on a label alone.
+                if held.contains(&day)
+                    && (sitting
+                        .start_time
+                        .is_none_or(|time| time < crate::sessions::EARLIEST_SITTING)
+                        || held_sessions.contains(&(
+                            day.0.clone(),
+                            day.1,
+                            sitting.session_type.clone(),
+                        )))
+                {
+                    stats.held_day += 1;
+                    run.record_already_ingested();
+                    continue;
+                }
+                let session_key = (day.0.clone(), day.1, sitting.session_type.clone());
                 if self.dry_run {
+                    held_sessions.insert(session_key);
+                    held.insert(day);
                     stats.added += 1;
                     run.succeeded += 1;
                     continue;
                 }
                 match self.ingest_sitting(sitting, parliament).await {
                     Ok(_) => {
+                        held_sessions.insert(session_key);
+                        held.insert(day);
                         stats.added += 1;
                         run.succeeded += 1;
                     }
@@ -815,7 +902,7 @@ impl<S: DataStore> IngestPipeline<S> {
                 }),
             )
             .await?;
-        let stored = match self.store.stored_sittings(start, end).await {
+        let stored = match self.store.stored_sitting_ids(start, end).await {
             Ok(stored) => stored,
             Err(error) => {
                 self.store
@@ -829,7 +916,23 @@ impl<S: DataStore> IngestPipeline<S> {
             ..Default::default()
         };
         let mut stats = IngestStats::default();
-        for (parliament, raw) in stored {
+        for sitting_id in stored {
+            let (parliament, raw) = match self.store.stored_sitting(sitting_id).await {
+                Ok(Some((Some(parliament), raw))) => (parliament, raw),
+                // Changed or removed since the ids were read.
+                Ok(Some((None, _))) | Ok(None) => {
+                    run.record_failure(
+                        &sitting_id.to_string(),
+                        "read_stored",
+                        &"the sitting no longer holds a transcript and parliament",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    run.record_failure(&sitting_id.to_string(), "read_stored", &error);
+                    continue;
+                }
+            };
             let url = raw
                 .get("url")
                 .and_then(|url| url.as_str())

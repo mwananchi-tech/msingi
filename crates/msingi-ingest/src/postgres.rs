@@ -1,13 +1,16 @@
 use async_trait::async_trait;
+
+mod sitting_rows;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use msingi::{CommitteeDetail, HansardSitting, House, KenyaLawBill};
 
 use crate::{
     Result,
+    bill_identity::{BillKey, BillRepairPlan, RepairBill, Target, plan_bill_repair},
     bill_match::BillIdentity,
     bill_name::{BillNamePlan, BillNamingState},
     committees::{HouseMember, external_key as committee_external_key},
@@ -71,6 +74,15 @@ const PARLIAMENT_SOURCE_MIGRATION: &str = include_str!("../migrations/0031_parli
 const KENYA_LAW_MIGRATION: &str = include_str!("../migrations/0032_kenya_law.sql");
 #[cfg(test)]
 const COMMITTEES_MIGRATION: &str = include_str!("../migrations/0033_committees.sql");
+#[cfg(test)]
+const SITTING_CAPTIONS_MIGRATION: &str = include_str!("../migrations/0034_sitting_captions.sql");
+#[cfg(test)]
+const PARTY_ABBREVIATION_MIGRATION: &str =
+    include_str!("../migrations/0035_party_abbreviation.sql");
+#[cfg(test)]
+const SUMMARY_SEARCH_MIGRATION: &str = include_str!("../migrations/0036_summary_search.sql");
+#[cfg(test)]
+const BILL_IDENTITY_MIGRATION: &str = include_str!("../migrations/0037_bill_identity.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -82,11 +94,144 @@ type HeldBillRow = (
     Option<NaiveDate>,
 );
 
-/// id, house, date, session_type, pdf_url, youtube_url
+/// id, date, house, session_type, raw_json, needs_link, needs_transcript,
+/// youtube_url, the listing's youtube_url
+type PendingYoutubeRow = (
+    Uuid,
+    NaiveDate,
+    String,
+    String,
+    serde_json::Value,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
+/// How full the database is, from [`PostgresStore::storage_health`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageHealth {
+    pub size_bytes: u64,
+    pub read_only: bool,
+}
+
+impl StorageHealth {
+    /// What to say about it, given the plan's disk limit in megabytes: an
+    /// error when writes are refused, a warning from 80% of the limit.
+    pub fn verdict(&self, limit_mb: Option<u64>) -> StorageVerdict {
+        let size_mb = self.size_bytes / 1_000_000;
+        if self.read_only {
+            return StorageVerdict::ReadOnly { size_mb };
+        }
+        match limit_mb {
+            Some(limit_mb) if limit_mb > 0 && size_mb * 100 >= limit_mb * 80 => {
+                StorageVerdict::NearLimit { size_mb, limit_mb }
+            }
+            _ => StorageVerdict::Ok,
+        }
+    }
+}
+
+/// See [`StorageHealth::verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageVerdict {
+    Ok,
+    NearLimit { size_mb: u64, limit_mb: u64 },
+    ReadOnly { size_mb: u64 },
+}
+
+/// Fold copies of one sitting into `survivor`, inside `tx`.
+///
+/// The survivor takes the copies' sources, so their URLs still resolve to
+/// it, and any video, captions or section timestamps it lacks. The copies
+/// are then deleted with their derived rows, which only repeat the
+/// survivor's.
+async fn fold_sittings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    survivor: Uuid,
+    duplicates: &[Uuid],
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE sittings sv SET
+            youtube_url = COALESCE(sv.youtube_url,
+                (SELECT d.youtube_url FROM sittings d
+                 WHERE d.id = ANY($2) AND d.youtube_url IS NOT NULL
+                 ORDER BY d.id LIMIT 1)),
+            youtube_transcript = COALESCE(sv.youtube_transcript,
+                (SELECT d.youtube_transcript FROM sittings d
+                 WHERE d.id = ANY($2) AND d.youtube_transcript IS NOT NULL
+                 ORDER BY d.id LIMIT 1))
+        WHERE sv.id = $1
+        "#,
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(duplicates)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO sitting_captions (sitting_id, segments)
+        SELECT $1, c.segments FROM sitting_captions c
+        WHERE c.sitting_id = ANY($2)
+        ORDER BY c.sitting_id LIMIT 1
+        ON CONFLICT (sitting_id) DO NOTHING
+        "#,
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(duplicates)
+    .execute(&mut **tx)
+    .await?;
+    // One copy's timestamps, and only when the survivor has none: two sets
+    // would collide on the section identity.
+    sqlx::query(
+        r#"
+        UPDATE sitting_section_timestamps SET sitting_id = $1
+        WHERE sitting_id = (SELECT t.sitting_id FROM sitting_section_timestamps t
+                            WHERE t.sitting_id = ANY($2)
+                            ORDER BY t.sitting_id LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM sitting_section_timestamps t WHERE t.sitting_id = $1)
+        "#,
+    )
+    .persistent(false)
+    .bind(survivor)
+    .bind(duplicates)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE sitting_sources SET sitting_id = $1 WHERE sitting_id = ANY($2)")
+        .persistent(false)
+        .bind(survivor)
+        .bind(duplicates)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM sittings WHERE id = ANY($1)")
+        .persistent(false)
+        .bind(duplicates)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// One day's copies of a joint sitting, folded into `survivor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointSittingMerge {
+    pub date: NaiveDate,
+    pub survivor: Uuid,
+    pub duplicates: Vec<Uuid>,
+}
+
+/// id, house, date, session_type, start_time, from_parliament, size
+type HeldSessionRow = (Uuid, String, NaiveDate, String, Option<String>, bool, i64);
+
+/// id, house, date, session_type, pdf_url, youtube_url, start_time
 type HeldSittingRow = (
     Uuid,
     String,
     NaiveDate,
+    Option<String>,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -164,11 +309,20 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0032_kenya_law.sql"),
     "\n",
     include_str!("../migrations/0033_committees.sql"),
+    "\n",
+    include_str!("../migrations/0034_sitting_captions.sql"),
+    "\n",
+    include_str!("../migrations/0035_party_abbreviation.sql"),
+    "\n",
+    include_str!("../migrations/0036_summary_search.sql"),
+    "\n",
+    include_str!("../migrations/0037_bill_identity.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
     UPDATE sittings SET
         source    = COALESCE($7, source),
+        house     = COALESCE($8, house),
         summary   = COALESCE($1, summary),
         sentiment = COALESCE($2, sentiment),
         pdf_url   = COALESCE($3, pdf_url),
@@ -246,6 +400,27 @@ pub struct PostgresStore {
     pool: PgPool,
 }
 
+/// The advisory lock every migration run takes, so only one job migrates at
+/// a time. Any fixed number works.
+const MIGRATION_LOCK_KEY: i64 = 0x6d73_696e_6769;
+
+/// The one-row record of which migration script last ran. Created under the
+/// migration lock, since two concurrent `CREATE TABLE IF NOT EXISTS` race.
+const MIGRATION_RECORD_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS msingi_migrations (
+        id          INT         PRIMARY KEY CHECK (id = 1),
+        script_hash TEXT        NOT NULL,
+        applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+"#;
+
+/// Whether the recorded script is this build's.
+const MIGRATIONS_APPLIED_SQL: &str = r#"
+    SELECT coalesce(
+        (SELECT script_hash = md5($1) FROM msingi_migrations WHERE id = 1),
+        false)
+"#;
+
 impl PostgresStore {
     pub async fn connect(database_url: &str) -> Result<Self> {
         // persistent(false) on every query uses PostgreSQL's unnamed prepared statement slot,
@@ -268,12 +443,21 @@ impl PostgresStore {
     /// The members of both Houses in one parliament, for matching committee
     /// members.
     pub async fn house_members(&self, parliament: &str) -> Result<Vec<HouseMember>> {
-        let rows: Vec<(Uuid, String, String)> =
-            sqlx::query_as("SELECT id, house, name FROM members WHERE parliament = $1")
-                .persistent(false)
-                .bind(parliament)
-                .fetch_all(&self.pool)
-                .await?;
+        // Each member under their own name, and under the names Hansard's
+        // speakers linked to them use, without the "(Constituency, Party)".
+        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+            r#"
+            SELECT id, house, name FROM members WHERE parliament = $1
+            UNION
+            SELECT m.id, m.house, btrim(regexp_replace(s.name, '\(.*$', ''))
+            FROM speakers s JOIN members m ON m.id = s.member_id
+            WHERE m.parliament = $1
+            "#,
+        )
+        .persistent(false)
+        .bind(parliament)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .into_iter()
             .filter_map(|(id, house, name)| {
@@ -409,6 +593,561 @@ impl PostgresStore {
         Ok(result.rows_affected())
     }
 
+    /// The database's size in bytes and whether it refuses writes. Supabase
+    /// turns on `default_transaction_read_only` when a project outgrows its
+    /// plan's disk, and every write then fails (#179).
+    pub async fn storage_health(&self) -> Result<StorageHealth> {
+        let (size_bytes, read_only): (i64, String) = sqlx::query_as(
+            "SELECT pg_database_size(current_database()), current_setting('default_transaction_read_only')",
+        )
+        .persistent(false)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(StorageHealth {
+            size_bytes: size_bytes.max(0) as u64,
+            read_only: read_only == "on",
+        })
+    }
+
+    /// Fold every copy of a joint sitting into one sitting per day (#174).
+    ///
+    /// mzalendo publishes a joint sitting of both Houses under each House,
+    /// sometimes twice, so one joint sitting is held as several rows. A row
+    /// is a joint sitting when it is labelled one, or its transcript opens
+    /// with "JOINT SITTING OF THE NATIONAL ASSEMBLY AND THE SENATE". For each
+    /// day, the row Parliament's PDF is attached to survives (else the
+    /// National Assembly's, else the first): it takes the other rows'
+    /// sources, so their URLs still resolve to it, and any video or captions
+    /// it lacks; it is labelled joint; and the other rows are deleted with
+    /// their derived rows, which only repeat the survivor's.
+    /// Fold `duplicates` into `survivor` in one transaction: see
+    /// [`fold_sittings`]. The copies are deleted.
+    pub async fn fold_sittings_into(&self, survivor: Uuid, duplicates: &[Uuid]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        fold_sittings(&mut tx, survivor, duplicates).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn merge_joint_sittings(&self, dry_run: bool) -> Result<Vec<JointSittingMerge>> {
+        let days: Vec<(NaiveDate, Vec<Uuid>)> = sqlx::query_as(
+            r#"
+            SELECT s.date,
+                   array_agg(s.id ORDER BY
+                       EXISTS (SELECT 1 FROM sitting_sources ss
+                               JOIN data_sources ds ON ds.id = ss.data_source_id
+                               WHERE ss.sitting_id = s.id AND ds.source_key = $1) DESC,
+                       (s.house = 'National Assembly') DESC,
+                       s.id)
+            FROM sittings s
+            WHERE s.house = 'Joint Sitting'
+               OR (s.raw_json->'sections'->0)::text
+                  ILIKE '%JOINT SITTING OF THE NATIONAL ASSEMBLY AND THE SENATE%'
+            GROUP BY s.date
+            ORDER BY s.date
+            "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut merges = Vec::with_capacity(days.len());
+        for (date, ids) in days {
+            let Some((&survivor, duplicates)) = ids.split_first() else {
+                continue;
+            };
+            let merge = JointSittingMerge {
+                date,
+                survivor,
+                duplicates: duplicates.to_vec(),
+            };
+            if !dry_run {
+                let mut tx = self.pool.begin().await?;
+                fold_sittings(&mut tx, survivor, duplicates).await?;
+                sqlx::query(
+                    r#"
+                    UPDATE sittings SET
+                        house = 'Joint Sitting',
+                        raw_json = jsonb_set(raw_json, '{house}', '"joint"')
+                    WHERE id = $1
+                    "#,
+                )
+                .persistent(false)
+                .bind(survivor)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+            merges.push(merge);
+        }
+        Ok(merges)
+    }
+
+    /// Every held sitting with what the session repair needs (#202).
+    pub async fn held_sessions(&self) -> Result<Vec<crate::sessions::HeldSession>> {
+        let rows: Vec<HeldSessionRow> = sqlx::query_as(
+            r#"
+                SELECT s.id, s.house, s.date, s.session_type,
+                       s.raw_json->>'start_time',
+                       EXISTS (SELECT 1 FROM sitting_sources ss
+                               JOIN data_sources ds ON ds.id = ss.data_source_id
+                               WHERE ss.sitting_id = s.id AND ds.source_key = $1),
+                       octet_length(s.raw_json::text)::bigint
+                FROM sittings s
+                ORDER BY s.date, s.house, s.id
+                "#,
+        )
+        .persistent(false)
+        .bind(PARLIAMENT_SOURCE_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, house, date, session_type, start, from_parliament, size)| {
+                    crate::sessions::HeldSession {
+                        id,
+                        house,
+                        date,
+                        session_type,
+                        start_time: start
+                            .and_then(|t| NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
+                        from_parliament,
+                        size,
+                        opening: None,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// A fingerprint of each sitting's first five speeches, whitespace
+    /// folded and each cut to 300 characters: copies of one sitting share
+    /// it, and two sittings almost never do.
+    pub async fn opening_fingerprints(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            r#"
+            WITH speeches AS (
+                SELECT s.id,
+                       row_number() OVER (PARTITION BY s.id
+                                          ORDER BY sec.ord, sub.ord NULLS FIRST, con.ord) AS n,
+                       con.c->>'content' AS content
+                FROM sittings s
+                CROSS JOIN LATERAL jsonb_array_elements(s.raw_json->'sections')
+                    WITH ORDINALITY sec(v, ord)
+                LEFT JOIN LATERAL jsonb_array_elements(sec.v->'subsections')
+                    WITH ORDINALITY sub(v, ord) ON TRUE
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    COALESCE(sub.v->'contributions', sec.v->'contributions'))
+                    WITH ORDINALITY con(c, ord)
+                WHERE s.id = ANY($1)
+            )
+            SELECT id,
+                   md5(string_agg(left(regexp_replace(content, '\s+', ' ', 'g'), 300),
+                                  '|' ORDER BY n))
+            FROM speeches
+            WHERE n <= 5
+            GROUP BY id
+            "#,
+        )
+        .persistent(false)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Give every bill its own row and every row one bill, and take each
+    /// sponsor from the bill's movers (`fix-bills`). Reads each sitting's
+    /// stored transcript once, as the ingest would, plans the repair with
+    /// [`plan_bill_repair`], and applies it in one transaction unless
+    /// `dry_run`. Running it again on a repaired store changes nothing.
+    pub async fn fix_bills(&self, dry_run: bool) -> Result<FixBillsReport> {
+        use crate::bill_identity::{RepairMention, reading_for};
+        use std::collections::BTreeMap;
+
+        let (bills, debates) = self.bill_repair_rows().await?;
+        let names: HashMap<Uuid, &str> = bills
+            .iter()
+            .map(|bill| (bill.id, bill.name.as_str()))
+            .collect();
+        let mut by_sitting: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+        for (i, debate) in debates.iter().enumerate() {
+            by_sitting.entry(debate.sitting_id).or_default().push(i);
+        }
+
+        let mut report = FixBillsReport {
+            debates: debates.len(),
+            sittings: by_sitting.len(),
+            dry_run,
+            ..Default::default()
+        };
+        let mut mentions: Vec<RepairMention> = Vec::with_capacity(debates.len());
+        let mut movers: Vec<(Uuid, Option<MoverKey>)> = Vec::with_capacity(debates.len());
+        for (sitting_id, indexes) in &by_sitting {
+            let read = self
+                .stored_sitting(*sitting_id)
+                .await?
+                .and_then(|(parliament, raw)| {
+                    let sitting: HansardSitting = serde_json::from_value(raw).ok()?;
+                    Some((parliament, crate::extract::extract_bills(&sitting)))
+                });
+            if read.is_none() {
+                report.unreadable += 1;
+            }
+            for &i in indexes {
+                let debate = &debates[i];
+                let reading = read.as_ref().and_then(|(_, extracted)| {
+                    reading_for(&debate.section_title, debate.stage.as_deref(), extracted)
+                });
+                let (name, key, mover) = match reading {
+                    Some(reading) => (reading.name, reading.key, reading.mover),
+                    None => (
+                        names
+                            .get(&debate.bill_id)
+                            .copied()
+                            .unwrap_or_default()
+                            .to_string(),
+                        BillKey::parse(&debate.section_title),
+                        None,
+                    ),
+                };
+                let parliament = read.as_ref().and_then(|(parliament, _)| parliament.clone());
+                movers.push((
+                    debate.id,
+                    mover.zip(parliament).map(|(mover, parliament)| {
+                        (mover.name, mover.url, debate.house.clone(), parliament)
+                    }),
+                ));
+                mentions.push(RepairMention {
+                    id: debate.id,
+                    bill_id: debate.bill_id,
+                    date: debate.date,
+                    house: debate.house.clone(),
+                    name,
+                    key,
+                });
+            }
+        }
+
+        let plan = plan_bill_repair(&bills, &mentions);
+        let mut into: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, target) in &plan.moves {
+            let label = match target {
+                Target::Held(id) => format!("{} [{id}]", names.get(id).copied().unwrap_or("?")),
+                Target::New(index) => format!(
+                    "new: {} ({})",
+                    plan.new_bills[*index].name,
+                    plan.new_bills[*index].key.printed()
+                ),
+            };
+            *into.entry(label).or_default() += 1;
+        }
+        for (label, count) in into {
+            report
+                .details
+                .push(format!("{count} debate(s) move to {label}"));
+        }
+        for (duplicate, survivor) in &plan.merges {
+            report.details.push(format!(
+                "merge {} [{duplicate}] into {} [{survivor}]",
+                names.get(duplicate).copied().unwrap_or("?"),
+                names.get(survivor).copied().unwrap_or("?")
+            ));
+        }
+        for (copy, bill) in &plan.copies {
+            report.details.push(format!(
+                "fold copy {} [{copy}] into {} [{bill}]",
+                names.get(copy).copied().unwrap_or("?"),
+                names.get(bill).copied().unwrap_or("?")
+            ));
+        }
+        for renumber in &plan.renumbered {
+            report.details.push(format!(
+                "{} [{}] takes its own number {}",
+                names.get(&renumber.bill_id).copied().unwrap_or("?"),
+                renumber.bill_id,
+                renumber.key.printed()
+            ));
+        }
+        report.planned_new = plan.new_bills.len();
+        report.planned_moves = plan.moves.len();
+        report.planned_merges = plan.merges.len() + plan.copies.len();
+        report.planned_renumbers = plan.renumbered.len();
+        report.with_mover = movers.iter().filter(|(_, mover)| mover.is_some()).count();
+        if dry_run {
+            return Ok(report);
+        }
+
+        let mut keys: Vec<MoverKey> = movers.iter().filter_map(|(_, key)| key.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        let speaker_ids = self.speaker_ids(&keys).await?;
+        let movers: Vec<(Uuid, Option<Uuid>)> = movers
+            .into_iter()
+            .map(|(mention, key)| (mention, key.and_then(|key| speaker_ids.get(&key).copied())))
+            .collect();
+        report.applied = Some(self.apply_bill_repair(&plan, &movers).await?);
+        Ok(report)
+    }
+
+    /// Every bill and every active debate, for `fix-bills`.
+    pub async fn bill_repair_rows(&self) -> Result<(Vec<RepairBill>, Vec<StoredDebate>)> {
+        let bills: Vec<(Uuid, String, Option<String>)> =
+            sqlx::query_as("SELECT id, name, bill_number FROM bills")
+                .persistent(false)
+                .fetch_all(&self.pool)
+                .await?;
+        let debates: Vec<StoredDebateRow> = sqlx::query_as(
+            r#"
+                SELECT id, bill_id, sitting_id, date, house, section_title, stage
+                FROM bill_mentions
+                WHERE active
+                "#,
+        )
+        .persistent(false)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((
+            bills
+                .into_iter()
+                .map(|(id, name, number)| RepairBill {
+                    id,
+                    name,
+                    key: number.as_deref().and_then(BillKey::parse),
+                })
+                .collect(),
+            debates
+                .into_iter()
+                .map(
+                    |(id, bill_id, sitting_id, date, house, section_title, stage)| StoredDebate {
+                        id,
+                        bill_id,
+                        sitting_id,
+                        date,
+                        house,
+                        section_title,
+                        stage,
+                    },
+                )
+                .collect(),
+        ))
+    }
+
+    /// The speaker row of each (name, url, house, parliament), created when
+    /// missing, as a sitting's write would.
+    pub async fn speaker_ids(
+        &self,
+        keys: &[(String, Option<String>, String, String)],
+    ) -> Result<HashMap<(String, Option<String>, String, String), Uuid>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let names: Vec<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+        let urls: Vec<Option<&str>> = keys.iter().map(|k| k.1.as_deref()).collect();
+        let houses: Vec<&str> = keys.iter().map(|k| k.2.as_str()).collect();
+        let parliaments: Vec<&str> = keys.iter().map(|k| k.3.as_str()).collect();
+        let rows: Vec<(Uuid, String, Option<String>, String, String)> = sqlx::query_as(
+            r#"
+            INSERT INTO speakers (id, name, url, house, parliament)
+            SELECT uuid_generate_v4(), t.name, t.url, t.house, t.parliament
+            FROM (SELECT DISTINCT * FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[], $4::TEXT[]))
+                AS t(name, url, house, parliament)
+            ON CONFLICT (name, url, house, parliament) DO UPDATE SET name = EXCLUDED.name
+            RETURNING id, name, url, house, parliament
+            "#,
+        )
+        .persistent(false)
+        .bind(&names)
+        .bind(&urls)
+        .bind(&houses)
+        .bind(&parliaments)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, url, house, parliament)| ((name, url, house, parliament), id))
+            .collect())
+    }
+
+    /// Apply a `fix-bills` plan in one transaction: create the new bills,
+    /// move debates, merge emptied rows, renumber rows that carried another
+    /// bill's number (clearing their tracker, document and Kenya Law links
+    /// so those are matched again), mark changed journeys stale, record each
+    /// debate's mover, and take every sponsor from the movers.
+    pub async fn apply_bill_repair(
+        &self,
+        plan: &BillRepairPlan,
+        movers: &[(Uuid, Option<Uuid>)],
+    ) -> Result<BillRepairCounts> {
+        let mut tx = self.pool.begin().await?;
+        let mut counts = BillRepairCounts::default();
+
+        // Movers first, so debates folded together below keep one. Only a
+        // debate stored without a mover gets one: ingest writes movers as it
+        // stores debates, and its choice stands.
+        let (mentions, speakers): (Vec<Uuid>, Vec<Uuid>) = movers
+            .iter()
+            .filter_map(|(mention, speaker)| speaker.map(|speaker| (*mention, speaker)))
+            .unzip();
+        if !mentions.is_empty() {
+            let updated = sqlx::query(
+                r#"
+                UPDATE bill_mentions bm SET mover_id = t.speaker
+                FROM UNNEST($1::UUID[], $2::UUID[]) AS t(mention, speaker)
+                WHERE bm.id = t.mention AND bm.mover_id IS NULL
+                "#,
+            )
+            .persistent(false)
+            .bind(&mentions)
+            .bind(&speakers)
+            .execute(&mut *tx)
+            .await?;
+            counts.movers = updated.rows_affected();
+        }
+
+        let mut new_ids: Vec<Uuid> = Vec::with_capacity(plan.new_bills.len());
+        for bill in &plan.new_bills {
+            let (id,): (Uuid,) = sqlx::query_as(
+                r#"
+                INSERT INTO bills (id, name, bill_number, year, house, updated_at)
+                VALUES (uuid_generate_v4(), $1, $2, $3, $4, now())
+                RETURNING id
+                "#,
+            )
+            .persistent(false)
+            .bind(&bill.name)
+            .bind(bill.key.printed())
+            .bind(bill.key.year)
+            .bind(bill.key.house())
+            .fetch_one(&mut *tx)
+            .await?;
+            new_ids.push(id);
+        }
+        counts.created = new_ids.len() as u64;
+
+        if !plan.moves.is_empty() {
+            let mentions: Vec<Uuid> = plan.moves.iter().map(|(mention, _)| *mention).collect();
+            let targets: Vec<Uuid> = plan
+                .moves
+                .iter()
+                .map(|(_, target)| match target {
+                    Target::Held(id) => *id,
+                    Target::New(index) => new_ids[*index],
+                })
+                .collect();
+            sqlx::query(
+                r#"
+                CREATE TEMP TABLE mention_move (
+                    mention UUID PRIMARY KEY,
+                    target  UUID NOT NULL
+                ) ON COMMIT DROP
+                "#,
+            )
+            .persistent(false)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO mention_move (mention, target) SELECT * FROM UNNEST($1::UUID[], $2::UUID[])",
+            )
+            .persistent(false)
+            .bind(&mentions)
+            .bind(&targets)
+            .execute(&mut *tx)
+            .await?;
+            move_mentions_in(&mut tx).await?;
+            counts.moved = plan.moves.len() as u64;
+        }
+
+        merge_bills_in(&mut tx, &plan.merges).await?;
+        counts.merged = plan.merges.len() as u64;
+
+        for renumber in &plan.renumbered {
+            sqlx::query(
+                r#"
+                UPDATE bills SET
+                    bill_number = $2, year = $3, house = $4,
+                    tracker_url = NULL, stage = NULL, stage_kind = NULL,
+                    stage_date = NULL, stage_history = NULL, stage_checked_at = NULL,
+                    document_url = NULL, document_kind = NULL, document_checked_at = NULL,
+                    kenya_law_url = NULL, kenya_law_work = NULL, kenya_law_date = NULL,
+                    name_checked_at = NULL, news_checked_at = NULL,
+                    updated_at = now()
+                WHERE id = $1
+                "#,
+            )
+            .persistent(false)
+            .bind(renumber.bill_id)
+            .bind(renumber.key.printed())
+            .bind(renumber.key.year)
+            .bind(renumber.key.house())
+            .execute(&mut *tx)
+            .await?;
+        }
+        counts.renumbered = plan.renumbered.len() as u64;
+
+        // Undebated copies fold in after renumbering, which clears links
+        // that belonged to another number; theirs are this number's.
+        merge_bills_in(&mut tx, &plan.copies).await?;
+        counts.merged += plan.copies.len() as u64;
+
+        // Their debates changed, so their journeys are written again; new
+        // bills have none yet and are picked up as pending.
+        let stale = sqlx::query(
+            r#"
+            UPDATE bills SET summary_stale_at = COALESCE(summary_stale_at, now())
+            WHERE id = ANY($1) AND summary IS NOT NULL
+            "#,
+        )
+        .persistent(false)
+        .bind(&plan.touched)
+        .execute(&mut *tx)
+        .await?;
+        counts.stale_journeys = stale.rows_affected();
+
+        // A numbered bill started in the House its number names, whichever
+        // House a debate was first stored from.
+        counts.houses = sitting_rows::house_from_number(&mut tx).await?;
+
+        counts.sponsors = sitting_rows::refresh_bill_sponsors(&mut tx, None).await?;
+        tx.commit().await?;
+        Ok(counts)
+    }
+
+    /// Apply a session repair: fold each group of copies into its survivor,
+    /// then relabel. Each fold is one transaction, as in
+    /// [`Self::merge_joint_sittings`].
+    pub async fn apply_session_repairs(
+        &self,
+        plan: &crate::sessions::SessionRepairPlan,
+    ) -> Result<()> {
+        for fold in &plan.folds {
+            let mut tx = self.pool.begin().await?;
+            fold_sittings(&mut tx, fold.survivor, &fold.duplicates).await?;
+            tx.commit().await?;
+        }
+        for relabel in &plan.relabels {
+            sqlx::query(
+                r#"
+                UPDATE sittings SET
+                    session_type = $2,
+                    raw_json = jsonb_set(raw_json, '{session_type}', to_jsonb($2::text))
+                WHERE id = $1
+                "#,
+            )
+            .persistent(false)
+            .bind(relabel.id)
+            .bind(&relabel.to)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Every bill, as the Kenya Law matcher sees it.
     pub async fn held_bills(&self) -> Result<Vec<HeldBill>> {
         let rows: Vec<HeldBillRow> = sqlx::query_as(
@@ -505,7 +1244,7 @@ impl PostgresStore {
             r#"
             SELECT id, house, date,
                    COALESCE(NULLIF(raw_json->>'session_type', ''), session_type),
-                   pdf_url, youtube_url
+                   pdf_url, youtube_url, raw_json->>'start_time', raw_json->>'date'
             FROM sittings
             WHERE parliament = $1
             ORDER BY date, id
@@ -517,21 +1256,27 @@ impl PostgresStore {
         .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, house, date, session_type, pdf_url, youtube_url)| {
-                let house = match house.as_str() {
-                    "National Assembly" => House::NationalAssembly,
-                    "Senate" => House::Senate,
-                    _ => return None,
-                };
-                Some(HeldSitting {
-                    id,
-                    house,
-                    date,
-                    session_type: known_session(session_type.as_deref()),
-                    pdf_url,
-                    youtube_url,
-                })
-            })
+            .filter_map(
+                |(id, house, date, session_type, pdf_url, youtube_url, start, recorded)| {
+                    let house = match house.as_str() {
+                        "National Assembly" => House::NationalAssembly,
+                        "Senate" => House::Senate,
+                        "Joint Sitting" => House::Joint,
+                        _ => return None,
+                    };
+                    Some(HeldSitting {
+                        id,
+                        house,
+                        date,
+                        session_type: known_session(session_type.as_deref()),
+                        pdf_url,
+                        youtube_url,
+                        start_time: start
+                            .and_then(|t| NaiveTime::parse_from_str(&t, "%H:%M:%S").ok()),
+                        recorded_date: recorded.and_then(|d| d.parse().ok()),
+                    })
+                },
+            )
             .collect())
     }
 
@@ -646,7 +1391,26 @@ impl PostgresStore {
             .await?;
         }
 
-        let (sitting_id, sitting_source_id) = if let Some((sitting_id, source_id)) = resolved {
+        // A joint sitting of both Houses is one sitting, whichever House's
+        // listing or which source it arrives from: a new source of it
+        // attaches to the joint sitting already held for that day.
+        let held_joint: Option<Uuid> = if resolved.is_none() && sitting.house == House::Joint {
+            sqlx::query_scalar(
+                "SELECT id FROM sittings WHERE house = $1 AND date = $2 ORDER BY id LIMIT 1",
+            )
+            .persistent(false)
+            .bind(&house)
+            .bind(sitting.date)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        };
+
+        let existing = resolved
+            .map(|(sitting_id, source_id)| (sitting_id, Some(source_id)))
+            .or(held_joint.map(|sitting_id| (sitting_id, None)));
+        let (sitting_id, sitting_source_id) = if let Some((sitting_id, source_id)) = existing {
             sqlx::query(UPDATE_SITTING_SQL)
                 .persistent(false)
                 .bind(sitting.summary.as_deref())
@@ -656,9 +1420,10 @@ impl PostgresStore {
                 .bind(parliament)
                 .bind(sitting_id)
                 .bind(&source)
+                .bind(&house)
                 .execute(&mut **tx)
                 .await?;
-            (sitting_id, Some(source_id))
+            (sitting_id, source_id)
         } else {
             let (sitting_id,): (Uuid,) = sqlx::query_as(INSERT_SITTING_SQL)
                 .persistent(false)
@@ -934,8 +1699,65 @@ impl PostgresStore {
 
 #[async_trait]
 impl DataStore for PostgresStore {
+    /// Bring the schema up to date, once per change to the migrations.
+    ///
+    /// Every pipeline command calls this on startup, and several jobs share
+    /// the database. Running the script each time took heavy table locks
+    /// (`ADD COLUMN IF NOT EXISTS` takes one even when the column exists),
+    /// so two starts, or a start and a long job, could deadlock (#171).
+    /// Now a start whose migrations already ran only reads one row. When the
+    /// script did change, it runs in one transaction under an advisory lock,
+    /// so only one job ever migrates at a time, and records its hash.
     async fn migrate(&self) -> Result<()> {
-        sqlx::raw_sql(MIGRATIONS).execute(&self.pool).await?;
+        // Unlocked fast path: read only. Creating the record table here
+        // would race with another start doing the same.
+        let recorded: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.msingi_migrations') IS NOT NULL")
+                .persistent(false)
+                .fetch_one(&self.pool)
+                .await?;
+        if recorded {
+            let applied: bool = sqlx::query_scalar(MIGRATIONS_APPLIED_SQL)
+                .persistent(false)
+                .bind(MIGRATIONS)
+                .fetch_one(&self.pool)
+                .await?;
+            if applied {
+                return Ok(());
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .persistent(false)
+            .bind(MIGRATION_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::Executor::execute(&mut *tx, MIGRATION_RECORD_SQL).await?;
+        // Another job may have migrated while this one waited for the lock.
+        let applied: bool = sqlx::query_scalar(MIGRATIONS_APPLIED_SQL)
+            .persistent(false)
+            .bind(MIGRATIONS)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !applied {
+            // A plain multi-statement string runs as a simple query, like
+            // `raw_sql`, but through the transaction.
+            sqlx::Executor::execute(&mut *tx, MIGRATIONS).await?;
+            sqlx::query(
+                r#"
+                INSERT INTO msingi_migrations (id, script_hash, applied_at)
+                VALUES (1, md5($1), now())
+                ON CONFLICT (id) DO UPDATE
+                    SET script_hash = EXCLUDED.script_hash, applied_at = now()
+                "#,
+            )
+            .persistent(false)
+            .bind(MIGRATIONS)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1030,206 +1852,9 @@ impl DataStore for PostgresStore {
                 .await?;
         }
 
-        for (speaker, speech_count) in speakers {
-            let (speaker_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO speakers (id, name, url, house, parliament)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4)
-                ON CONFLICT (name, url, house, parliament) DO UPDATE
-                    SET name = EXCLUDED.name
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(&speaker.name)
-            .bind(speaker.url.as_deref())
-            .bind(sitting.house.to_string())
-            .bind(parliament)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO sitting_speakers
-                    (sitting_id, speaker_id, speech_count, active, input_hash)
-                VALUES ($1, $2, $3, true, md5($3::text))
-                ON CONFLICT (sitting_id, speaker_id) DO UPDATE SET
-                    speech_count = EXCLUDED.speech_count,
-                    active = true,
-                    last_seen_at = now(),
-                    input_hash = EXCLUDED.input_hash
-                "#,
-            )
-            .persistent(false)
-            .bind(sitting_id)
-            .bind(speaker_id)
-            .bind(*speech_count as i32)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        for mention in bill_mentions {
-            let (bill_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO bills (id, name, bill_number, year, sponsor, updated_at)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, now())
-                ON CONFLICT (name) DO UPDATE SET
-                    bill_number = COALESCE(EXCLUDED.bill_number, bills.bill_number),
-                    year = COALESCE(EXCLUDED.year, bills.year),
-                    sponsor = COALESCE(EXCLUDED.sponsor, bills.sponsor),
-                    updated_at = now()
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(&mention.bill.name)
-            .bind(mention.bill.bill_number.as_deref())
-            .bind(mention.bill.year)
-            .bind(mention.bill.sponsor.as_deref())
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let (mention_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO bill_mentions
-                    (id, bill_id, sitting_id, house, date, stage, section_title,
-                     speech_count, active)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, $5, $6, $7, true)
-                ON CONFLICT (bill_id, sitting_id, stage) DO UPDATE SET
-                    house = EXCLUDED.house,
-                    date = EXCLUDED.date,
-                    section_title = EXCLUDED.section_title,
-                    speech_count = EXCLUDED.speech_count,
-                    active = true,
-                    last_seen_at = now()
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(bill_id)
-            .bind(sitting_id)
-            .bind(sitting.house.to_string())
-            .bind(sitting.date)
-            .bind(mention.stage.as_deref())
-            .bind(&mention.section_title)
-            .bind(mention.speech_count as i32)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            for contributor in &mention.contributors {
-                let (speaker_id,): (Uuid,) = sqlx::query_as(
-                    r#"
-                    INSERT INTO speakers (id, name, url, house, parliament)
-                    VALUES (uuid_generate_v4(), $1, $2, $3, $4)
-                    ON CONFLICT (name, url, house, parliament) DO UPDATE
-                        SET name = EXCLUDED.name
-                    RETURNING id
-                    "#,
-                )
-                .persistent(false)
-                .bind(&contributor.name)
-                .bind(contributor.url.as_deref())
-                .bind(sitting.house.to_string())
-                .bind(parliament)
-                .fetch_one(&mut *tx)
-                .await?;
-                sqlx::query(
-                    r#"
-                    INSERT INTO bill_mention_speakers
-                        (bill_mention_id, speaker_id, speech_count, contributions_text,
-                         active, input_hash)
-                    VALUES ($1, $2, $3, $4, true,
-                            md5($3::text || chr(31) || COALESCE($4, '')))
-                    ON CONFLICT (bill_mention_id, speaker_id) DO UPDATE SET
-                        summary_stale_at = CASE
-                            WHEN bill_mention_speakers.summary IS NOT NULL
-                             AND bill_mention_speakers.input_hash IS DISTINCT FROM EXCLUDED.input_hash
-                            THEN COALESCE(bill_mention_speakers.summary_stale_at, now())
-                            ELSE bill_mention_speakers.summary_stale_at
-                        END,
-                        speech_count = EXCLUDED.speech_count,
-                        contributions_text = EXCLUDED.contributions_text,
-                        active = true,
-                        last_seen_at = now(),
-                        input_hash = EXCLUDED.input_hash
-                    "#,
-                )
-                .persistent(false)
-                .bind(mention_id)
-                .bind(speaker_id)
-                .bind(contributor.speech_count as i32)
-                .bind(&contributor.contributions_text)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
-        for topic in topics {
-            let (topic_id,): (Uuid,) = sqlx::query_as(
-                r#"
-                INSERT INTO topics
-                    (id, sitting_id, section_type, title, speech_count, active)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, true)
-                ON CONFLICT (sitting_id, section_type, title) DO UPDATE SET
-                    speech_count = EXCLUDED.speech_count,
-                    active = true,
-                    last_seen_at = now()
-                RETURNING id
-                "#,
-            )
-            .persistent(false)
-            .bind(sitting_id)
-            .bind(&topic.section_type)
-            .bind(&topic.title)
-            .bind(topic.speech_count as i32)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            for contributor in &topic.contributors {
-                let (speaker_id,): (Uuid,) = sqlx::query_as(
-                    r#"
-                    INSERT INTO speakers (id, name, url, house, parliament)
-                    VALUES (uuid_generate_v4(), $1, $2, $3, $4)
-                    ON CONFLICT (name, url, house, parliament) DO UPDATE
-                        SET name = EXCLUDED.name
-                    RETURNING id
-                    "#,
-                )
-                .persistent(false)
-                .bind(&contributor.speaker.name)
-                .bind(contributor.speaker.url.as_deref())
-                .bind(sitting.house.to_string())
-                .bind(parliament)
-                .fetch_one(&mut *tx)
-                .await?;
-                sqlx::query(
-                    r#"
-                    INSERT INTO topic_speakers
-                        (topic_id, speaker_id, speech_count, contributions_text, active, input_hash)
-                    VALUES ($1, $2, $3, $4, true,
-                            md5($3::text || chr(31) || COALESCE($4, '')))
-                    ON CONFLICT (topic_id, speaker_id) DO UPDATE SET
-                        summary_stale_at = CASE
-                            WHEN topic_speakers.summary IS NOT NULL
-                             AND topic_speakers.input_hash IS DISTINCT FROM EXCLUDED.input_hash
-                            THEN COALESCE(topic_speakers.summary_stale_at, now())
-                            ELSE topic_speakers.summary_stale_at
-                        END,
-                        speech_count = EXCLUDED.speech_count,
-                        contributions_text = EXCLUDED.contributions_text,
-                        active = true,
-                        last_seen_at = now(),
-                        input_hash = EXCLUDED.input_hash
-                    "#,
-                )
-                .persistent(false)
-                .bind(topic_id)
-                .bind(speaker_id)
-                .bind(contributor.speech_count as i32)
-                .bind(&contributor.contributions_text)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
+        // One upsert per table rather than per row (#76).
+        let rows = sitting_rows::SittingRows::plan(speakers, bill_mentions, topics);
+        sitting_rows::write(&mut tx, sitting_id, sitting, parliament, &rows).await?;
 
         // Parent hashes include the active contributor hashes, so appearance
         // and journey summaries become stale when contribution input changes.
@@ -1350,11 +1975,13 @@ impl DataStore for PostgresStore {
             .collect())
     }
 
-    async fn held_sitting_days(&self) -> Result<Vec<(String, NaiveDate)>> {
-        Ok(sqlx::query_as("SELECT DISTINCT house, date FROM sittings")
-            .persistent(false)
-            .fetch_all(&self.pool)
-            .await?)
+    async fn held_sitting_sessions(&self) -> Result<Vec<(String, NaiveDate, String)>> {
+        Ok(
+            sqlx::query_as("SELECT DISTINCT house, date, session_type FROM sittings")
+                .persistent(false)
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     async fn attached_parliament_pdf_keys(&self) -> Result<Vec<String>> {
@@ -1365,9 +1992,14 @@ impl DataStore for PostgresStore {
         &self,
         parliament: &str,
     ) -> Result<Vec<ParliamentTranscriptTarget>> {
-        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        let parliament_source = serde_json::to_value(msingi::DataSource::Parliament)?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
             r#"
-            SELECT DISTINCT ON (s.id) s.id, ss.source_url, s.raw_json
+            SELECT DISTINCT ON (s.id) s.id, ss.source_url,
+                   coalesce(s.raw_json->>'source' = $3, false)
             FROM sitting_sources ss
             JOIN data_sources ds ON ds.id = ss.data_source_id
             JOIN sittings s ON s.id = ss.sitting_id
@@ -1378,15 +2010,18 @@ impl DataStore for PostgresStore {
         .persistent(false)
         .bind(PARLIAMENT_SOURCE_KEY)
         .bind(parliament)
+        .bind(&parliament_source)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(sitting_id, pdf_url, held)| ParliamentTranscriptTarget {
-                sitting_id,
-                pdf_url,
-                held,
-            })
+            .map(
+                |(sitting_id, pdf_url, from_parliament)| ParliamentTranscriptTarget {
+                    sitting_id,
+                    pdf_url,
+                    from_parliament,
+                },
+            )
             .collect())
     }
 
@@ -1402,6 +2037,7 @@ impl DataStore for PostgresStore {
                 source = $2,
                 pdf_url = $3,
                 raw_json = $4,
+                house = $5,
                 -- The words did not change, so a summary that matched the
                 -- old transcript matches this one.
                 generated_summary_input_hash = CASE
@@ -1417,6 +2053,7 @@ impl DataStore for PostgresStore {
         .bind(sitting.source.to_string())
         .bind(sitting.pdf_url.as_deref())
         .bind(&raw_json)
+        .bind(sitting.house.to_string())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1874,16 +2511,16 @@ impl DataStore for PostgresStore {
         Ok(rows)
     }
 
-    async fn stored_sittings(
+    async fn stored_sitting_ids(
         &self,
         start: Option<NaiveDate>,
         end: Option<NaiveDate>,
-    ) -> Result<Vec<(String, serde_json::Value)>> {
-        let rows: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
+    ) -> Result<Vec<Uuid>> {
+        Ok(sqlx::query_scalar(
             r#"
-            SELECT parliament, raw_json
+            SELECT id
             FROM sittings
-            WHERE raw_json ? 'sections'
+            WHERE raw_json ? 'sections' AND parliament IS NOT NULL
               AND ($1::date IS NULL OR date >= $1)
               AND ($2::date IS NULL OR date <= $2)
             ORDER BY date, id
@@ -1893,11 +2530,20 @@ impl DataStore for PostgresStore {
         .bind(start)
         .bind(end)
         .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(parliament, raw)| Some((parliament?, raw)))
-            .collect())
+        .await?)
+    }
+
+    async fn stored_sitting(
+        &self,
+        sitting_id: Uuid,
+    ) -> Result<Option<(Option<String>, serde_json::Value)>> {
+        Ok(sqlx::query_as(
+            "SELECT parliament, raw_json FROM sittings WHERE id = $1 AND raw_json ? 'sections'",
+        )
+        .persistent(false)
+        .bind(sitting_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn list_bill_identities(&self) -> Result<Vec<BillIdentity>> {
@@ -2081,270 +2727,12 @@ impl DataStore for PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         if !plan.merges.is_empty() {
-            let duplicates: Vec<Uuid> = plan.merges.iter().map(|merge| merge.duplicate).collect();
-            let survivors: Vec<Uuid> = plan.merges.iter().map(|merge| merge.survivor).collect();
-
-            sqlx::query(
-                r#"
-                CREATE TEMP TABLE bill_merge_map (
-                    duplicate UUID PRIMARY KEY,
-                    survivor  UUID NOT NULL
-                ) ON COMMIT DROP
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO bill_merge_map (duplicate, survivor)
-                SELECT * FROM UNNEST($1::uuid[], $2::uuid[])
-                "#,
-            )
-            .persistent(false)
-            .bind(&duplicates)
-            .bind(&survivors)
-            .execute(&mut *tx)
-            .await?;
-
-            // Two bills named for the same debate can hold the same mention
-            // slot. Those mentions fold into one row before the rest move.
-            sqlx::query(
-                r#"
-                CREATE TEMP TABLE bill_mention_map (
-                    duplicate UUID PRIMARY KEY,
-                    survivor  UUID NOT NULL
-                ) ON COMMIT DROP
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                r#"
-                WITH slots AS (
-                    SELECT bm.id, bm.sitting_id, bm.stage,
-                           COALESCE(m.survivor, bm.bill_id) AS survivor,
-                           (m.duplicate IS NULL) AS on_survivor
-                    FROM bill_mentions bm
-                    LEFT JOIN bill_merge_map m ON m.duplicate = bm.bill_id
-                    WHERE bm.bill_id IN (SELECT duplicate FROM bill_merge_map)
-                       OR bm.bill_id IN (SELECT survivor FROM bill_merge_map)
-                ), ranked AS (
-                    SELECT id,
-                           first_value(id) OVER (
-                               PARTITION BY survivor, sitting_id, stage
-                               ORDER BY on_survivor DESC, id
-                           ) AS target
-                    FROM slots
-                )
-                INSERT INTO bill_mention_map (duplicate, survivor)
-                SELECT id, target FROM ranked WHERE id <> target
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                WITH totals AS (
-                    SELECT mm.survivor,
-                           sum(dm.speech_count)::int AS speech_count,
-                           bool_or(dm.active) AS active,
-                           (array_agg(dm.section_title
-                                      ORDER BY length(dm.section_title) DESC))[1]
-                               AS section_title
-                    FROM bill_mention_map mm
-                    JOIN bill_mentions dm ON dm.id = mm.duplicate
-                    GROUP BY mm.survivor
-                ), moved AS (
-                    SELECT DISTINCT ON (mm.survivor)
-                           mm.survivor, dm.summary, dm.summary_model,
-                           dm.summary_input_hash, dm.summary_prompt_version,
-                           dm.summary_generated_at, dm.summary_stale_at
-                    FROM bill_mention_map mm
-                    JOIN bill_mentions dm ON dm.id = mm.duplicate
-                    WHERE dm.summary IS NOT NULL
-                    ORDER BY mm.survivor, dm.summary_generated_at DESC NULLS LAST
-                )
-                UPDATE bill_mentions sm SET
-                    speech_count = sm.speech_count + t.speech_count,
-                    section_title = CASE
-                        WHEN length(t.section_title) > length(sm.section_title)
-                        THEN t.section_title ELSE sm.section_title END,
-                    active = sm.active OR t.active,
-                    summary = COALESCE(sm.summary, mv.summary),
-                    summary_model = CASE WHEN sm.summary IS NULL
-                        THEN mv.summary_model ELSE sm.summary_model END,
-                    summary_input_hash = CASE WHEN sm.summary IS NULL
-                        THEN mv.summary_input_hash ELSE sm.summary_input_hash END,
-                    summary_prompt_version = CASE WHEN sm.summary IS NULL
-                        THEN mv.summary_prompt_version ELSE sm.summary_prompt_version END,
-                    summary_generated_at = CASE WHEN sm.summary IS NULL
-                        THEN mv.summary_generated_at ELSE sm.summary_generated_at END,
-                    -- The merged row is a new input, so an existing summary
-                    -- has to be regenerated rather than trusted.
-                    summary_stale_at = CASE WHEN sm.summary IS NOT NULL
-                        THEN now() ELSE mv.summary_stale_at END
-                FROM totals t
-                LEFT JOIN moved mv ON mv.survivor = t.survivor
-                WHERE sm.id = t.survivor
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            // One speaker can appear in both rows. Aggregate first so the
-            // upsert never touches the same key twice.
-            sqlx::query(
-                r#"
-                INSERT INTO bill_mention_speakers AS bms (
-                    bill_mention_id, speaker_id, speech_count, contributions_text,
-                    active, first_seen_at, last_seen_at, input_hash
-                )
-                SELECT mm.survivor, d.speaker_id,
-                       sum(d.speech_count)::int,
-                       string_agg(DISTINCT d.contributions_text, E'\n'),
-                       bool_or(d.active),
-                       min(d.first_seen_at),
-                       max(d.last_seen_at),
-                       max(d.input_hash)
-                FROM bill_mention_map mm
-                JOIN bill_mention_speakers d ON d.bill_mention_id = mm.duplicate
-                GROUP BY mm.survivor, d.speaker_id
-                ON CONFLICT (bill_mention_id, speaker_id) DO UPDATE SET
-                    -- Colliding mentions come from different sections, so
-                    -- counts add up unless the same speech was copied twice.
-                    speech_count = CASE
-                        WHEN strpos(bms.contributions_text,
-                                    EXCLUDED.contributions_text) > 0
-                        THEN greatest(bms.speech_count, EXCLUDED.speech_count)
-                        ELSE bms.speech_count + EXCLUDED.speech_count
-                    END,
-                    contributions_text = CASE
-                        WHEN bms.contributions_text IS NULL
-                        THEN EXCLUDED.contributions_text
-                        WHEN EXCLUDED.contributions_text IS NULL
-                        THEN bms.contributions_text
-                        WHEN strpos(bms.contributions_text,
-                                    EXCLUDED.contributions_text) > 0
-                        THEN bms.contributions_text
-                        ELSE concat_ws(E'\n', bms.contributions_text,
-                                       EXCLUDED.contributions_text)
-                    END,
-                    summary_stale_at = CASE WHEN bms.summary IS NOT NULL
-                        THEN now() ELSE bms.summary_stale_at END,
-                    first_seen_at = least(bms.first_seen_at, EXCLUDED.first_seen_at),
-                    last_seen_at = greatest(bms.last_seen_at, EXCLUDED.last_seen_at),
-                    active = bms.active OR EXCLUDED.active
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                DELETE FROM bill_mentions
-                WHERE id IN (SELECT duplicate FROM bill_mention_map)
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                UPDATE bill_mentions bm SET bill_id = m.survivor
-                FROM bill_merge_map m
-                WHERE bm.bill_id = m.duplicate
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            // Keep whatever the survivor was missing. When both rows have a
-            // journey summary the survivor's stands and the other is stale.
-            sqlx::query(
-                r#"
-                UPDATE bills b SET
-                    bill_number = COALESCE(b.bill_number, d.bill_number),
-                    year = COALESCE(b.year, d.year),
-                    sponsor = COALESCE(b.sponsor, d.sponsor),
-                    sponsor_id = COALESCE(b.sponsor_id, d.sponsor_id),
-                    tracker_url = COALESCE(b.tracker_url, d.tracker_url),
-                    stage = COALESCE(b.stage, d.stage),
-                    stage_kind = COALESCE(b.stage_kind, d.stage_kind),
-                    stage_date = COALESCE(b.stage_date, d.stage_date),
-                    stage_history = COALESCE(b.stage_history, d.stage_history),
-                    stage_checked_at = greatest(
-                        b.stage_checked_at, d.stage_checked_at),
-                    document_url = COALESCE(b.document_url, d.document_url),
-                    document_kind = COALESCE(b.document_kind, d.document_kind),
-                    kenya_law_url = COALESCE(b.kenya_law_url, d.kenya_law_url),
-                    kenya_law_work = COALESCE(b.kenya_law_work, d.kenya_law_work),
-                    kenya_law_date = COALESCE(b.kenya_law_date, d.kenya_law_date),
-                    house = COALESCE(b.house, d.house),
-                    document_checked_at = greatest(
-                        b.document_checked_at, d.document_checked_at),
-                    name_source = COALESCE(b.name_source, d.name_source),
-                    name_checked_at = greatest(
-                        b.name_checked_at, d.name_checked_at),
-                    news_checked_at = NULL,
-                    summary = COALESCE(b.summary, d.summary),
-                    summary_model = CASE WHEN b.summary IS NULL
-                        THEN d.summary_model ELSE b.summary_model END,
-                    summary_input_hash = CASE WHEN b.summary IS NULL
-                        THEN d.summary_input_hash ELSE b.summary_input_hash END,
-                    summary_prompt_version = CASE WHEN b.summary IS NULL
-                        THEN d.summary_prompt_version ELSE b.summary_prompt_version END,
-                    summary_generated_at = CASE WHEN b.summary IS NULL
-                        THEN d.summary_generated_at ELSE b.summary_generated_at END,
-                    summary_stale_at = CASE
-                        WHEN b.summary IS NOT NULL THEN now()
-                        ELSE d.summary_stale_at END,
-                    updated_at = now()
-                FROM (
-                    SELECT DISTINCT ON (m.survivor)
-                           m.survivor AS survivor_id, dup.*
-                    FROM bill_merge_map m
-                    JOIN bills dup ON dup.id = m.duplicate
-                    ORDER BY m.survivor,
-                             (dup.tracker_url IS NULL),
-                             (dup.bill_number IS NULL),
-                             dup.updated_at DESC
-                ) d
-                WHERE b.id = d.survivor_id
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO bill_news (bill_id, article_id, model, linked_at)
-                SELECT m.survivor, n.article_id, n.model, n.linked_at
-                FROM bill_news n
-                JOIN bill_merge_map m ON m.duplicate = n.bill_id
-                ON CONFLICT (bill_id, article_id) DO NOTHING
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                DELETE FROM bills WHERE id IN (SELECT duplicate FROM bill_merge_map)
-                "#,
-            )
-            .persistent(false)
-            .execute(&mut *tx)
-            .await?;
+            let merges: Vec<(Uuid, Uuid)> = plan
+                .merges
+                .iter()
+                .map(|merge| (merge.duplicate, merge.survivor))
+                .collect();
+            merge_bills_in(&mut tx, &merges).await?;
         }
 
         let renamed = plan.renames.len() as u64;
@@ -2763,7 +3151,8 @@ impl DataStore for PostgresStore {
                             THEN $3 ELSE $2 END AS min_score
                 FROM speakers sp
                 JOIN speaker_houses sh ON sh.speaker_id = sp.id
-                JOIN members m ON m.house = sh.house
+                -- A joint sitting's speakers are members of either House.
+                JOIN members m ON (m.house = sh.house OR sh.house = 'Joint Sitting')
                               AND m.parliament = sh.parliament
                               AND ($1::TEXT IS NULL OR m.parliament = $1)
             ), ranked AS (
@@ -2835,26 +3224,12 @@ impl DataStore for PostgresStore {
     }
 
     async fn link_bill_sponsors_to_members(&self) -> Result<u64> {
-        let linked = sqlx::query_scalar::<_, i64>(
-            r#"
-            WITH updated AS (
-                UPDATE bills b
-                SET sponsor_id = (
-                    SELECT id FROM match_member(b.sponsor, 0.4)
-                    ORDER BY score DESC
-                    LIMIT 1
-                )
-                WHERE b.sponsor IS NOT NULL
-                  AND b.sponsor_id IS NULL
-                RETURNING 1
-            )
-            SELECT count(*)::BIGINT FROM updated
-            "#,
-        )
-        .persistent(false)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(linked as u64)
+        // Speakers may have just been linked to members, so every bill's
+        // sponsor is taken from its movers again.
+        let mut tx = self.pool.begin().await?;
+        let changed = sitting_rows::refresh_bill_sponsors(&mut tx, None).await?;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     async fn pending_bill_appearance_summaries(
@@ -3114,38 +3489,44 @@ impl DataStore for PostgresStore {
         limit: u32,
         oldest_first: bool,
     ) -> Result<Vec<PendingSittingYoutube>> {
-        let rows = sqlx::query_as::<
-            _,
-            (
-                Uuid,
-                NaiveDate,
-                String,
-                String,
-                serde_json::Value,
-                bool,
-                bool,
-                Option<String>,
-            ),
-        >(&format!(
+        let rows: Vec<PendingYoutubeRow> = sqlx::query_as(&format!(
             r#"
-            SELECT id, date, house, session_type, raw_json,
-                   youtube_url IS NULL AS needs_link,
-                   youtube_transcript IS NULL AS needs_transcript,
-                   youtube_url
-            FROM sittings
-            WHERE (youtube_url IS NULL
-                   OR youtube_transcript IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM sitting_section_timestamps sst
-                                  WHERE sst.sitting_id = sittings.id))
-              AND trim(split_part(session_type, '·', 1)) IN ('Morning Sitting', 'Afternoon Sitting')
-              AND source = 'https://mzalendo.com'
-            ORDER BY date {}
+            WITH listed AS (
+                SELECT DISTINCT ON (ss.sitting_id)
+                       ss.sitting_id, ss.raw_metadata->>'youtube_url' AS url
+                FROM sitting_sources ss
+                JOIN data_sources ds ON ds.id = ss.data_source_id
+                WHERE ds.source_key = $2
+                  AND ss.raw_metadata->>'youtube_url' IS NOT NULL
+                ORDER BY ss.sitting_id, ss.last_seen_at DESC
+            )
+            SELECT s.id, s.date, s.house, s.session_type, s.raw_json,
+                   s.youtube_url IS NULL AS needs_link,
+                   s.youtube_transcript IS NULL AS needs_transcript,
+                   s.youtube_url,
+                   listed.url
+            FROM sittings s
+            LEFT JOIN listed ON listed.sitting_id = s.id
+            WHERE (
+                    -- A missing link is only worth a run when Parliament's
+                    -- listing offers a video to confirm.
+                    (s.youtube_url IS NULL AND listed.url IS NOT NULL)
+                 OR (s.youtube_url IS NOT NULL AND (
+                        s.youtube_transcript IS NULL
+                     OR NOT EXISTS (SELECT 1 FROM sitting_section_timestamps sst
+                                    WHERE sst.sitting_id = s.id)))
+                  )
+              AND trim(split_part(s.session_type, '·', 1)) IN ('Morning Sitting', 'Afternoon Sitting')
+              -- Streams began in 2013: the old site's sittings have none.
+              AND s.source <> 'https://info.mzalendo.com'
+            ORDER BY s.date {}
             LIMIT $1
             "#,
             if oldest_first { "ASC" } else { "DESC" },
         ))
         .persistent(false)
         .bind(limit as i32)
+        .bind(PARLIAMENT_SOURCE_KEY)
         .fetch_all(&self.pool)
         .await?;
 
@@ -3161,6 +3542,7 @@ impl DataStore for PostgresStore {
                     needs_link,
                     needs_transcript,
                     youtube_url,
+                    listed_youtube_url,
                 )| {
                     PendingSittingYoutube {
                         sitting_id,
@@ -3171,6 +3553,7 @@ impl DataStore for PostgresStore {
                         needs_link,
                         needs_transcript,
                         youtube_url,
+                        listed_youtube_url,
                     }
                 },
             )
@@ -3204,14 +3587,9 @@ impl DataStore for PostgresStore {
         .execute(&mut *tx)
         .await?;
 
-        // A fresh fetch is truth: replace the sitting's segments wholesale.
+        // A fresh fetch is truth: replace the sitting's captions wholesale.
+        // A repeated start time keeps its first line.
         if !transcript_segments.is_empty() {
-            sqlx::query("DELETE FROM sitting_transcript_segments WHERE sitting_id = $1")
-                .persistent(false)
-                .bind(sitting_id)
-                .execute(&mut *tx)
-                .await?;
-
             let start_ms: Vec<i64> = transcript_segments
                 .iter()
                 .map(|segment| segment.start_ms)
@@ -3222,10 +3600,14 @@ impl DataStore for PostgresStore {
                 .collect();
             sqlx::query(
                 r#"
-                INSERT INTO sitting_transcript_segments (sitting_id, start_ms, text)
-                SELECT $1, s.ms, s.line
-                FROM UNNEST($2::bigint[], $3::text[]) AS s(ms, line)
-                ON CONFLICT DO NOTHING
+                INSERT INTO sitting_captions (sitting_id, segments)
+                SELECT $1, jsonb_agg(jsonb_build_array(s.ms, s.line) ORDER BY s.ms)
+                FROM (
+                    SELECT DISTINCT ON (ms) ms, line
+                    FROM UNNEST($2::bigint[], $3::text[]) WITH ORDINALITY AS u(ms, line, n)
+                    ORDER BY ms, n
+                ) s
+                ON CONFLICT (sitting_id) DO UPDATE SET segments = EXCLUDED.segments
                 "#,
             )
             .persistent(false)
@@ -3246,10 +3628,11 @@ impl DataStore for PostgresStore {
     ) -> Result<Vec<TranscriptSegment>> {
         let rows = sqlx::query_as::<_, (i64, String)>(
             r#"
-            SELECT start_ms, text
-            FROM sitting_transcript_segments
+            SELECT (pair->>0)::BIGINT, pair->>1
+            FROM sitting_captions,
+                 jsonb_array_elements(segments) WITH ORDINALITY AS e(pair, n)
             WHERE sitting_id = $1
-            ORDER BY start_ms
+            ORDER BY n
             "#,
         )
         .persistent(false)
@@ -3302,19 +3685,461 @@ impl DataStore for PostgresStore {
     }
 }
 
+/// id, bill_id, sitting_id, date, house, section_title, stage.
+type StoredDebateRow = (Uuid, Uuid, Uuid, NaiveDate, String, String, Option<String>);
+
+/// A stored debate, for `fix-bills`.
+#[derive(Debug, Clone)]
+pub struct StoredDebate {
+    pub id: Uuid,
+    pub bill_id: Uuid,
+    pub sitting_id: Uuid,
+    pub date: NaiveDate,
+    pub house: String,
+    pub section_title: String,
+    pub stage: Option<String>,
+}
+
+/// A speaker as `speakers` is unique on: name, url, house, parliament.
+type MoverKey = (String, Option<String>, String, String);
+
+/// What `fix-bills` found, planned and (unless a dry run) changed.
+#[derive(Debug, Default, Clone)]
+pub struct FixBillsReport {
+    pub debates: usize,
+    pub sittings: usize,
+    /// Sittings whose stored transcript could not be read.
+    pub unreadable: usize,
+    pub planned_new: usize,
+    pub planned_moves: usize,
+    pub planned_merges: usize,
+    pub planned_renumbers: usize,
+    /// Debates whose transcript names a mover.
+    pub with_mover: usize,
+    pub dry_run: bool,
+    /// One line per destination, merge and renumbering.
+    pub details: Vec<String>,
+    pub applied: Option<BillRepairCounts>,
+}
+
+impl FixBillsReport {
+    /// Whether the store needed no repair of bill identity.
+    pub fn is_clean(&self) -> bool {
+        self.planned_new == 0
+            && self.planned_moves == 0
+            && self.planned_merges == 0
+            && self.planned_renumbers == 0
+    }
+}
+
+impl std::fmt::Display for FixBillsReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} debate(s) read from {} sitting(s) ({} unreadable); {} new bill(s), {} debate(s) moved, {} merge(s), {} renumbered; {} debate(s) with a mover",
+            self.debates,
+            self.sittings,
+            self.unreadable,
+            self.planned_new,
+            self.planned_moves,
+            self.planned_merges,
+            self.planned_renumbers,
+            self.with_mover
+        )?;
+        match &self.applied {
+            Some(counts) => write!(
+                f,
+                ". Applied: {} created, {} moved, {} merged, {} renumbered, {} journey(s) marked stale, {} House(s) corrected, {} mover(s) recorded, {} sponsor(s) changed",
+                counts.created,
+                counts.moved,
+                counts.merged,
+                counts.renumbered,
+                counts.stale_journeys,
+                counts.houses,
+                counts.movers,
+                counts.sponsors
+            ),
+            None if self.dry_run => write!(f, " (dry run, nothing changed)"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What `fix-bills` changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BillRepairCounts {
+    pub created: u64,
+    pub moved: u64,
+    pub merged: u64,
+    pub renumbered: u64,
+    pub stale_journeys: u64,
+    pub houses: u64,
+    pub movers: u64,
+    pub sponsors: u64,
+}
+
+/// Fold each duplicate bill into its survivor inside `tx`: its debates move
+/// (colliding ones fold into one row), the survivor keeps what it was
+/// missing, news links move, and the duplicate is deleted. `merges` holds
+/// (duplicate, survivor) pairs.
+async fn merge_bills_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    merges: &[(Uuid, Uuid)],
+) -> Result<()> {
+    if merges.is_empty() {
+        return Ok(());
+    }
+    let duplicates: Vec<Uuid> = merges.iter().map(|(duplicate, _)| *duplicate).collect();
+    let survivors: Vec<Uuid> = merges.iter().map(|(_, survivor)| *survivor).collect();
+
+    sqlx::query(
+        r#"
+            CREATE TEMP TABLE bill_merge_map (
+                duplicate UUID PRIMARY KEY,
+                survivor  UUID NOT NULL
+            ) ON COMMIT DROP
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+            INSERT INTO bill_merge_map (duplicate, survivor)
+            SELECT * FROM UNNEST($1::uuid[], $2::uuid[])
+            "#,
+    )
+    .persistent(false)
+    .bind(&duplicates)
+    .bind(&survivors)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TEMP TABLE mention_move (
+            mention UUID PRIMARY KEY,
+            target  UUID NOT NULL
+        ) ON COMMIT DROP
+        "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO mention_move (mention, target)
+        SELECT bm.id, m.survivor
+        FROM bill_mentions bm
+        JOIN bill_merge_map m ON m.duplicate = bm.bill_id
+        "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    move_mentions_in(tx).await?;
+
+    // Keep whatever the survivor was missing. When both rows have a
+    // journey summary the survivor's stands and the other is stale.
+    sqlx::query(
+        r#"
+            UPDATE bills b SET
+                bill_number = COALESCE(b.bill_number, d.bill_number),
+                year = COALESCE(b.year, d.year),
+                tracker_url = COALESCE(b.tracker_url, d.tracker_url),
+                stage = COALESCE(b.stage, d.stage),
+                stage_kind = COALESCE(b.stage_kind, d.stage_kind),
+                stage_date = COALESCE(b.stage_date, d.stage_date),
+                stage_history = COALESCE(b.stage_history, d.stage_history),
+                stage_checked_at = greatest(
+                    b.stage_checked_at, d.stage_checked_at),
+                document_url = COALESCE(b.document_url, d.document_url),
+                document_kind = COALESCE(b.document_kind, d.document_kind),
+                kenya_law_url = COALESCE(b.kenya_law_url, d.kenya_law_url),
+                kenya_law_work = COALESCE(b.kenya_law_work, d.kenya_law_work),
+                kenya_law_date = COALESCE(b.kenya_law_date, d.kenya_law_date),
+                house = COALESCE(b.house, d.house),
+                document_checked_at = greatest(
+                    b.document_checked_at, d.document_checked_at),
+                name_source = COALESCE(b.name_source, d.name_source),
+                name_checked_at = greatest(
+                    b.name_checked_at, d.name_checked_at),
+                news_checked_at = NULL,
+                summary = COALESCE(b.summary, d.summary),
+                summary_model = CASE WHEN b.summary IS NULL
+                    THEN d.summary_model ELSE b.summary_model END,
+                summary_input_hash = CASE WHEN b.summary IS NULL
+                    THEN d.summary_input_hash ELSE b.summary_input_hash END,
+                summary_prompt_version = CASE WHEN b.summary IS NULL
+                    THEN d.summary_prompt_version ELSE b.summary_prompt_version END,
+                summary_generated_at = CASE WHEN b.summary IS NULL
+                    THEN d.summary_generated_at ELSE b.summary_generated_at END,
+                summary_stale_at = CASE
+                    WHEN b.summary IS NOT NULL THEN now()
+                    ELSE d.summary_stale_at END,
+                updated_at = now()
+            FROM (
+                SELECT DISTINCT ON (m.survivor)
+                       m.survivor AS survivor_id, dup.*
+                FROM bill_merge_map m
+                JOIN bills dup ON dup.id = m.duplicate
+                ORDER BY m.survivor,
+                         (dup.tracker_url IS NULL),
+                         (dup.bill_number IS NULL),
+                         dup.updated_at DESC
+            ) d
+            WHERE b.id = d.survivor_id
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+            INSERT INTO bill_news (bill_id, article_id, model, linked_at)
+            SELECT m.survivor, n.article_id, n.model, n.linked_at
+            FROM bill_news n
+            JOIN bill_merge_map m ON m.duplicate = n.bill_id
+            ON CONFLICT (bill_id, article_id) DO NOTHING
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+            DELETE FROM bills WHERE id IN (SELECT duplicate FROM bill_merge_map)
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("DROP TABLE bill_merge_map")
+        .persistent(false)
+        .execute(&mut **tx)
+        .await?;
+    // The survivor's sponsor comes from its movers, now including the
+    // duplicates' debates, never from a duplicate's own sponsor fields.
+    sitting_rows::refresh_bill_sponsors(tx, None).await?;
+    Ok(())
+}
+
+/// Move the debates listed in the temp table `mention_move (mention,
+/// target)` to their target bills inside `tx`. A debate landing on a bill
+/// and stage the target already holds for that sitting folds into that row:
+/// speech counts add up, speakers merge, and a summary carries over when the
+/// kept row has none. Summaries of folded rows are marked stale.
+async fn move_mentions_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+    // A moved debate can land on a bill and stage that already has a row
+    // for its sitting. Those rows fold into one before the rest move.
+    sqlx::query(
+        r#"
+            CREATE TEMP TABLE bill_mention_map (
+                duplicate UUID PRIMARY KEY,
+                survivor  UUID NOT NULL
+            ) ON COMMIT DROP
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+            WITH slots AS (
+                SELECT bm.id, bm.sitting_id, bm.stage,
+                       COALESCE(mv.target, bm.bill_id) AS survivor,
+                       (mv.mention IS NULL) AS on_survivor
+                FROM bill_mentions bm
+                LEFT JOIN mention_move mv ON mv.mention = bm.id
+                WHERE bm.id IN (SELECT mention FROM mention_move)
+                   OR bm.bill_id IN (SELECT target FROM mention_move)
+            ), ranked AS (
+                SELECT id,
+                       first_value(id) OVER (
+                           PARTITION BY survivor, sitting_id, stage
+                           ORDER BY on_survivor DESC, id
+                       ) AS target
+                FROM slots
+            )
+            INSERT INTO bill_mention_map (duplicate, survivor)
+            SELECT id, target FROM ranked WHERE id <> target
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+            WITH totals AS (
+                SELECT mm.survivor,
+                       sum(dm.speech_count)::int AS speech_count,
+                       bool_or(dm.active) AS active,
+                       (array_agg(dm.section_title
+                                  ORDER BY length(dm.section_title) DESC))[1]
+                           AS section_title,
+                       (array_agg(dm.mover_id ORDER BY dm.id)
+                            FILTER (WHERE dm.mover_id IS NOT NULL))[1] AS mover_id
+                FROM bill_mention_map mm
+                JOIN bill_mentions dm ON dm.id = mm.duplicate
+                GROUP BY mm.survivor
+            ), moved AS (
+                SELECT DISTINCT ON (mm.survivor)
+                       mm.survivor, dm.summary, dm.summary_model,
+                       dm.summary_input_hash, dm.summary_prompt_version,
+                       dm.summary_generated_at, dm.summary_stale_at
+                FROM bill_mention_map mm
+                JOIN bill_mentions dm ON dm.id = mm.duplicate
+                WHERE dm.summary IS NOT NULL
+                ORDER BY mm.survivor, dm.summary_generated_at DESC NULLS LAST
+            )
+            UPDATE bill_mentions sm SET
+                speech_count = sm.speech_count + t.speech_count,
+                section_title = CASE
+                    WHEN length(t.section_title) > length(sm.section_title)
+                    THEN t.section_title ELSE sm.section_title END,
+                active = sm.active OR t.active,
+                mover_id = COALESCE(sm.mover_id, t.mover_id),
+                summary = COALESCE(sm.summary, mv.summary),
+                summary_model = CASE WHEN sm.summary IS NULL
+                    THEN mv.summary_model ELSE sm.summary_model END,
+                summary_input_hash = CASE WHEN sm.summary IS NULL
+                    THEN mv.summary_input_hash ELSE sm.summary_input_hash END,
+                summary_prompt_version = CASE WHEN sm.summary IS NULL
+                    THEN mv.summary_prompt_version ELSE sm.summary_prompt_version END,
+                summary_generated_at = CASE WHEN sm.summary IS NULL
+                    THEN mv.summary_generated_at ELSE sm.summary_generated_at END,
+                -- The merged row is a new input, so an existing summary
+                -- has to be regenerated rather than trusted.
+                summary_stale_at = CASE WHEN sm.summary IS NOT NULL
+                    THEN now() ELSE mv.summary_stale_at END
+            FROM totals t
+            LEFT JOIN moved mv ON mv.survivor = t.survivor
+            WHERE sm.id = t.survivor
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    // One speaker can appear in both rows. Aggregate first so the
+    // upsert never touches the same key twice.
+    sqlx::query(
+        r#"
+            INSERT INTO bill_mention_speakers AS bms (
+                bill_mention_id, speaker_id, speech_count, contributions_text,
+                active, first_seen_at, last_seen_at, input_hash
+            )
+            SELECT mm.survivor, d.speaker_id,
+                   sum(d.speech_count)::int,
+                   string_agg(DISTINCT d.contributions_text, E'\n'),
+                   bool_or(d.active),
+                   min(d.first_seen_at),
+                   max(d.last_seen_at),
+                   max(d.input_hash)
+            FROM bill_mention_map mm
+            JOIN bill_mention_speakers d ON d.bill_mention_id = mm.duplicate
+            GROUP BY mm.survivor, d.speaker_id
+            ON CONFLICT (bill_mention_id, speaker_id) DO UPDATE SET
+                -- Colliding mentions come from different sections, so
+                -- counts add up unless the same speech was copied twice.
+                speech_count = CASE
+                    WHEN strpos(bms.contributions_text,
+                                EXCLUDED.contributions_text) > 0
+                    THEN greatest(bms.speech_count, EXCLUDED.speech_count)
+                    ELSE bms.speech_count + EXCLUDED.speech_count
+                END,
+                contributions_text = CASE
+                    WHEN bms.contributions_text IS NULL
+                    THEN EXCLUDED.contributions_text
+                    WHEN EXCLUDED.contributions_text IS NULL
+                    THEN bms.contributions_text
+                    WHEN strpos(bms.contributions_text,
+                                EXCLUDED.contributions_text) > 0
+                    THEN bms.contributions_text
+                    ELSE concat_ws(E'\n', bms.contributions_text,
+                                   EXCLUDED.contributions_text)
+                END,
+                summary_stale_at = CASE WHEN bms.summary IS NOT NULL
+                    THEN now() ELSE bms.summary_stale_at END,
+                first_seen_at = least(bms.first_seen_at, EXCLUDED.first_seen_at),
+                last_seen_at = greatest(bms.last_seen_at, EXCLUDED.last_seen_at),
+                active = bms.active OR EXCLUDED.active
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+            DELETE FROM bill_mentions
+            WHERE id IN (SELECT duplicate FROM bill_mention_map)
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    // Two bills can swap debates of one sitting and stage, and Postgres
+    // checks the unique key row by row, so the moved rows first take a
+    // placeholder stage of their own and then get their stage back.
+    sqlx::query(
+        r#"
+        CREATE TEMP TABLE moving_stage ON COMMIT DROP AS
+        SELECT bm.id, bm.stage
+        FROM bill_mentions bm
+        JOIN mention_move mv ON mv.mention = bm.id
+        "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE bill_mentions bm
+        SET bill_id = mv.target, stage = 'moving ' || bm.id::text
+        FROM mention_move mv
+        WHERE bm.id = mv.mention
+        "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE bill_mentions bm SET stage = ms.stage
+        FROM moving_stage ms
+        WHERE bm.id = ms.id
+        "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+    // Dropped here so one transaction can move debates more than once.
+    sqlx::query("DROP TABLE bill_mention_map, mention_move, moving_stage")
+        .persistent(false)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BILL_DOCUMENT_MIGRATION, BILL_NAME_MIGRATION, BILL_STAGE_MIGRATION, COMMITTEES_MIGRATION,
-        DERIVED_RECONCILIATION_MIGRATION, FIND_CANONICAL_MEMBER_SQL,
-        FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
-        INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
-        KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS,
-        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
+        BILL_DOCUMENT_MIGRATION, BILL_IDENTITY_MIGRATION, BILL_NAME_MIGRATION,
+        BILL_STAGE_MIGRATION, COMMITTEES_MIGRATION, DERIVED_RECONCILIATION_MIGRATION,
+        FIND_CANONICAL_MEMBER_SQL, FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL,
+        FIND_MEMBER_SOURCE_BY_URL_SQL, INGESTION_RUN_ACCOUNTING_MIGRATION,
+        INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL, KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION,
+        MEMBER_STANDING_MIGRATION, MIGRATIONS, NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION,
+        PARTY_ABBREVIATION_MIGRATION, SITTING_CAPTIONS_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
         SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
         SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
-        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, UPDATE_CANONICAL_MEMBER_SQL,
-        UPDATE_SITTING_SQL,
+        SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, SUMMARY_SEARCH_MIGRATION,
+        UPDATE_CANONICAL_MEMBER_SQL, UPDATE_SITTING_SQL,
     };
 
     #[test]
@@ -3370,7 +4195,48 @@ mod tests {
         assert!(parliament_source_position < kenya_law_position);
         let committees_position = MIGRATIONS.find(COMMITTEES_MIGRATION).unwrap();
         assert!(kenya_law_position < committees_position);
-        assert!(MIGRATIONS.ends_with(COMMITTEES_MIGRATION));
+        let committees_position = MIGRATIONS.find(COMMITTEES_MIGRATION).unwrap();
+        let captions_position = MIGRATIONS.find(SITTING_CAPTIONS_MIGRATION).unwrap();
+        assert!(segments_position < captions_position);
+        assert!(committees_position < captions_position);
+        let party_position = MIGRATIONS.find(PARTY_ABBREVIATION_MIGRATION).unwrap();
+        assert!(captions_position < party_position);
+        let summary_search_position = MIGRATIONS.find(SUMMARY_SEARCH_MIGRATION).unwrap();
+        assert!(party_position < summary_search_position);
+        let bill_identity_position = MIGRATIONS.find(BILL_IDENTITY_MIGRATION).unwrap();
+        assert!(summary_search_position < bill_identity_position);
+        assert!(MIGRATIONS.ends_with(BILL_IDENTITY_MIGRATION));
+    }
+
+    #[test]
+    fn bill_identity_migration_is_idempotent_and_generated() {
+        let sql = BILL_IDENTITY_MIGRATION;
+        assert!(sql.contains("CREATE OR REPLACE FUNCTION bill_key_of(number TEXT)"));
+        assert!(sql.contains("IMMUTABLE"));
+        assert!(sql.contains("ALTER TABLE bills ADD COLUMN IF NOT EXISTS bill_key TEXT"));
+        assert!(sql.contains("GENERATED ALWAYS AS (bill_key_of(bill_number)) STORED"));
+        assert!(sql.contains("CREATE INDEX IF NOT EXISTS bills_bill_key_idx"));
+        assert!(sql.contains("ALTER TABLE bill_mentions ADD COLUMN IF NOT EXISTS mover_id UUID"));
+        assert!(!sql.contains("DROP "));
+        assert!(!sql.contains("DELETE FROM"));
+    }
+
+    #[test]
+    fn summary_search_migration_is_idempotent_and_generated() {
+        for table in ["bills", "topics"] {
+            assert!(SUMMARY_SEARCH_MIGRATION.contains(&format!(
+                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS summary_search_vector tsvector"
+            )));
+            assert!(SUMMARY_SEARCH_MIGRATION.contains(&format!(
+                "CREATE INDEX IF NOT EXISTS {table}_summary_search_vector_idx"
+            )));
+        }
+        assert_eq!(
+            SUMMARY_SEARCH_MIGRATION
+                .matches("GENERATED ALWAYS AS (to_tsvector('simple'::regconfig")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -3429,6 +4295,28 @@ mod tests {
         assert!(SOURCE_IDENTITY_MIGRATION.contains("INSERT INTO member_sources"));
         assert!(SOURCE_IDENTITY_MIGRATION.contains("external_key, source_url, normalized_url"));
         assert!(SOURCE_IDENTITY_MIGRATION.contains("ON CONFLICT DO NOTHING"));
+    }
+
+    #[test]
+    fn storage_verdicts() {
+        use crate::postgres::{StorageHealth, StorageVerdict};
+        let health = |mb: u64, read_only| StorageHealth {
+            size_bytes: mb * 1_000_000,
+            read_only,
+        };
+        assert_eq!(
+            health(883, true).verdict(Some(500)),
+            StorageVerdict::ReadOnly { size_mb: 883 }
+        );
+        assert_eq!(
+            health(400, false).verdict(Some(500)),
+            StorageVerdict::NearLimit {
+                size_mb: 400,
+                limit_mb: 500
+            }
+        );
+        assert_eq!(health(399, false).verdict(Some(500)), StorageVerdict::Ok);
+        assert_eq!(health(9_000, false).verdict(None), StorageVerdict::Ok);
     }
 
     #[test]

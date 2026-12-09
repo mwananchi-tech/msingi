@@ -52,6 +52,7 @@ jobs:
       - name: Refresh from Parliament
         env:
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          DB_SIZE_LIMIT_MB: ${{ vars.ENRICH_DB_SIZE_LIMIT_MB }}
           LOOKBACK_DAYS: ${{ inputs.lookback_days || 60 }}
         run: |
           set -u
@@ -72,6 +73,7 @@ jobs:
             echo "::endgroup::"
           }
           run parliament-sources --parliament 13th-parliament
-          run parliament-transcripts --parliament 13th-parliament --add-missing --start-date "$start"
+          run parliament-transcripts --parliament 13th-parliament --add-missing --start-date "$start" \
+            --skip crates/msingi-ingest/known-unreadable-pdfs.txt
           run parliament-sources --parliament 13th-parliament
           exit $failed

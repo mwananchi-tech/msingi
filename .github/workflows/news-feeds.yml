@@ -40,6 +40,7 @@ jobs:
       - name: Collect news feeds
         env:
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
+          DB_SIZE_LIMIT_MB: ${{ vars.ENRICH_DB_SIZE_LIMIT_MB }}
         run: |
           if [ -z "${DATABASE_URL:-}" ]; then
             echo "::notice::ENRICH_DATABASE_URL is not configured; skipping."

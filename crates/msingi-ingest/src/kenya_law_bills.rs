@@ -423,6 +423,7 @@ mod tests {
         let side = match house {
             House::NationalAssembly => "na",
             House::Senate => "senate",
+            House::Joint => unreachable!("Kenya Law lists no joint-sitting bills"),
         };
         let work = match number {
             Some(number) => format!("/akn/ke/bill/{side}/{year}/{number}"),

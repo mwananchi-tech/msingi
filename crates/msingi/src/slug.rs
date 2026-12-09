@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+#[cfg(all(feature = "archive", feature = "current"))]
 use crate::types::DataSource;
 
 const ARCHIVE_BASE: &str = "https://info.mzalendo.com";
@@ -88,6 +89,7 @@ pub fn member_slug(url: &str) -> String {
     url.to_string()
 }
 
+#[cfg(all(feature = "archive", feature = "current"))]
 /// Which source serves a sitting given as a slug, URL, or path.
 pub(crate) fn sitting_source(input: &str) -> DataSource {
     if input.contains("info.mzalendo.com")
@@ -100,6 +102,7 @@ pub(crate) fn sitting_source(input: &str) -> DataSource {
     }
 }
 
+#[cfg(all(feature = "archive", feature = "current"))]
 /// The URL to fetch for a sitting given as a slug, URL, or path.
 pub(crate) fn sitting_url(source: DataSource, input: &str) -> String {
     if input.starts_with("http") {
@@ -128,6 +131,7 @@ pub(crate) fn sitting_url(source: DataSource, input: &str) -> String {
     }
 }
 
+#[cfg(all(feature = "archive", feature = "current"))]
 /// What the current scraper should fetch for a member profile given as a
 /// slug, URL, or path: URLs and paths pass through, slugs become paths.
 pub(crate) fn member_profile_target(input: &str) -> String {
@@ -143,11 +147,13 @@ pub(crate) fn member_profile_target(input: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     fn resolve(input: &str) -> (DataSource, String) {
         let source = sitting_source(input);
         (source, sitting_url(source, input))
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn current_document_id_resolves_to_document_page() {
         assert_eq!(
@@ -159,6 +165,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn current_named_slug_resolves_to_hansard_page() {
         assert_eq!(
@@ -170,6 +177,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn archive_slug_resolves_to_archive_page() {
         assert_eq!(
@@ -183,6 +191,7 @@ mod tests {
         assert_eq!(resolve("senate/2006-03-21").0, DataSource::MzalendoArchive);
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn sitting_urls_and_paths_still_resolve() {
         let current = "https://mzalendo.com/democracy-tools/hansard/document/3409/";
@@ -209,6 +218,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn sitting_slug_round_trips_through_resolution() {
         for url in [
@@ -233,6 +243,7 @@ mod tests {
         assert_eq!(sitting_slug(pdf), pdf);
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn member_slug_round_trips_through_resolution() {
         let url = "https://mzalendo.com/mps-performance/national-assembly/13th-parliament/boss-gladys-jepkosgei/";
@@ -251,6 +262,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "archive", feature = "current"))]
     #[test]
     fn member_profile_urls_and_paths_pass_through() {
         let url = "https://mzalendo.com/mps-performance/national-assembly/13th-parliament/boss-gladys-jepkosgei/";

@@ -1,6 +1,6 @@
-<!-- The code blocks in this file are compiled as doctests: lib.rs includes it as the
-     crate's top-level doc. Keep them marked `rust,no_run`, because they call live
-     sources and CI runs offline. -->
+<!-- The Rust code blocks in this file are compiled as doctests: lib.rs includes it as
+     the crate's top-level doc when every source feature is on. Keep them marked
+     `rust,no_run`, because they call live sources and CI runs offline. -->
 
 # msingi
 
@@ -13,6 +13,28 @@ The core library of [msingi](https://github.com/mwananchi-tech/msingi) (formerly
 | [kenyalaw.org](https://kenyalaw.org) | `msingi::kenya_law::KenyaLawScraper` | Every bill both Houses have published since 2013 |
 
 Where the data is the same, the scrapers return the same types: a transcript is a `HansardSitting` whichever source read it. Most types are re-exported at the crate root. The [source traits](#source-traits) let code work with any scraper that offers a kind of data.
+
+**Before redistributing data** fetched with msingi, read [DATA_LICENSING.md](https://github.com/mwananchi-tech/msingi/blob/main/DATA_LICENSING.md). The data belongs to its sources, and the GPL covers only the code.
+
+## Features
+
+Every source is a Cargo feature, and all three are on by default. Turn off the defaults to build only the sources you use: the HTTP client, HTML parser, PDF extractor and the other source-only dependencies are enabled by these features.
+
+| Feature | Default | What it turns on |
+|---|---|---|
+| `mzalendo` | yes | `msingi::mzalendo::MzalendoHansardScraper`; it needs both halves below |
+| `archive` | with `mzalendo` | the info.mzalendo.com half |
+| `current` | with `mzalendo` | the mzalendo.com half |
+| `parliament` | yes | `msingi::parliament::ParliamentScraper` |
+| `kenya-law` | yes | `msingi::kenya_law::KenyaLawScraper` |
+
+```toml
+# Kenya Law's bill listing only: no mzalendo or Parliament code, and none of
+# their HTTP, HTML or PDF dependencies.
+msingi = { git = "https://github.com/mwananchi-tech/msingi", default-features = false, features = ["kenya-law"] }
+```
+
+The mzalendo facade routes between the archive and current sites, so it is built from both halves. Enable `mzalendo` rather than `archive` or `current` alone: a single half has no public scraper of its own.
 
 ## mzalendo
 
@@ -129,39 +151,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Source traits
 
-`msingi::source` holds one trait per kind of data. A scraper implements the traits for the data it has, so code that needs only "something that lists bills" does not have to name a site.
+`msingi::source` holds a trait per capability. A scraper implements the ones it has, so code that needs only "something that reads a transcript" does not have to name a site.
 
-| Trait | Gives | `MzalendoHansardScraper` | `ParliamentScraper` | `KenyaLawScraper` |
-|---|---|---|---|---|
-| `Source` | A key and a name for logs and run records | yes | yes | yes |
-| `TranscriptSource` | A sitting's transcript | yes | yes | |
-| `HansardPdfSource` | A House's Hansard PDF list, and the cover page of one PDF | | yes | |
-| `MemberSource` | A House's members | yes | | |
-| `CommitteeSource` | A House's committees, each with its members and reports | | yes | |
-| `BillListSource` | A list of bills | yes | | yes |
+| Trait | Gives | `MzalendoHansardScraper` | `ParliamentScraper` |
+|---|---|---|---|
+| `TranscriptSource` | A sitting's transcript, from a sitting page or a Hansard PDF | yes | yes |
+| `HansardPdfSource` | A House's Hansard PDF list, and the cover page of one PDF | | yes |
+| `CommitteeSource` | A House's committees, each with its members and reports | | yes |
+
+The traits a build gets follow its features: `HansardPdfSource` and `CommitteeSource` are Parliament's, so they exist only with the `parliament` feature on.
 
 ```rust,no_run
-use msingi::kenya_law::KenyaLawScraper;
 use msingi::mzalendo::MzalendoHansardScraper;
-use msingi::source::{BillListSource, SourceError};
+use msingi::parliament::ParliamentScraper;
+use msingi::source::{SourceError, TranscriptSource};
 
-// Counts the bills from any scraper that implements BillListSource.
-async fn count_bills(source: &impl BillListSource) -> Result<usize, SourceError> {
-    Ok(source.listed_bills().await?.len())
+// Counts the sections of the transcript at a URL, for any scraper that
+// implements TranscriptSource.
+async fn section_count(source: &impl TranscriptSource, url: &str) -> Result<usize, SourceError> {
+    Ok(source.transcript(url).await?.sections.len())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Both scrapers implement BillListSource, so the same function serves both.
-    let from_tracker = count_bills(&MzalendoHansardScraper::new()?).await?;
-    let from_kenya_law = count_bills(&KenyaLawScraper::new()?).await?;
+    // mzalendo serves sitting pages and Parliament serves its Hansard PDFs,
+    // so the same function reads either.
+    // A bare number is a document id on mzalendo's current site.
+    let page = section_count(&MzalendoHansardScraper::new()?, "3237").await?;
+    let pdf = section_count(
+        &ParliamentScraper::new()?,
+        "https://www.parliament.go.ke/sites/default/files/2026-11/hansard.pdf",
+    )
+    .await?;
 
-    println!("{from_tracker} bills on the tracker, {from_kenya_law} on Kenya Law");
+    println!("{page} sections from the page, {pdf} from the PDF");
 
     Ok(())
 }
 ```
 
-A parameter can also take `&dyn BillListSource` when the scraper is chosen at run time.
+Write the parameter as `&dyn TranscriptSource` instead to choose the scraper at run time.
 
-Each scraper has its own error type: `msingi::mzalendo::MzalendoScraperError`, `msingi::parliament::ScraperError` and `msingi::kenya_law::ScraperError`. The trait methods return `msingi::source::SourceError`, which wraps all three, so code written against a trait handles one error type.
+Not every capability is behind a trait. Member lists, the bill tracker and Kenya Law's listing are called on their concrete scrapers: each has one caller and nothing to substitute, so a trait would be indirection. Add one when a second source or a test double appears.
+
+Each enabled scraper has its own error type: `msingi::mzalendo::MzalendoScraperError`, `msingi::parliament::ScraperError` and `msingi::kenya_law::ScraperError`. The trait methods return `msingi::source::SourceError`, which wraps the errors of the sources that are on, so code written against a trait handles one error type.

@@ -61,3 +61,8 @@ jobs:
 
       - name: Clippy
         run: cargo clippy -- -D warnings
+
+      # Every source is a feature; each must build and lint on its own, and
+      # with the defaults off. Mirrors `make feature-check`.
+      - name: Feature combinations
+        run: make feature-check

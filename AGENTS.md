@@ -20,14 +20,16 @@ crates/
     src/kenya_law/   kenyalaw.org: the bill listing
     src/hansard_pdf.rs  Parliament's Hansard PDF format (cover + transcript), read by both
                         mzalendo (which re-hosts the PDFs) and Parliament
-    src/source.rs    Traits for what each source offers (HansardPdfSource, CommitteeSource,
-                     MemberSource, BillListSource); the impls live in each source's mod.rs
+    src/source.rs    Traits for what each source offers (TranscriptSource, and, behind
+                     `parliament`, HansardPdfSource and CommitteeSource); the impls live
+                     in each source's mod.rs
     fixtures/        Saved source pages (plain text), JSON responses and PDFs for offline parser tests
   msingi-cli/      `msingi` binary: sittings/sitting/members/all-members/profile, JSON/CSV/Parquet
   msingi-mcp/      MCP server (stdio: mcp-local, HTTP/SSE: mcp-web)
   msingi-ingest/   `msingi-pipeline` binary: ingest + enrich, PostgreSQL store
     migrations/      Idempotent SQL migrations (see "Database" below)
     tests/            #[ignore]d DB integration tests
+    prompts/         Every prompt sent to a model, one template file each (see "Code style")
 docs/                Deep-dives: ingestion.md, enrichment.md
 monitoring/          Prometheus + Grafana provisioning (make metrics-up)
 .spec*.md            Scratch planning docs at the repo root — not canonical documentation.
@@ -40,15 +42,17 @@ Each source is its own module with its own scraper; never reach one source throu
 
 - **One module per source**, laid out the same way: `mod.rs` (what the source is, its base URL, its public re-exports), `scraper.rs` (HTTP only: requests, pacing, retries, the `ScraperError` type), `parser.rs` (turning pages into types, no network; a `parser/` directory with one file per kind of page when there are several), and `types.rs` (what the parser returns).
 - **Public scraper per source**: `msingi::mzalendo::MzalendoHansardScraper`, `msingi::parliament::ParliamentScraper`, `msingi::kenya_law::KenyaLawScraper`. In docs, name each by its module path like this, not by the crate-root re-exports. `MzalendoHansardScraper` is mzalendo's facade only; don't add other sources' methods to it.
-- **Traits for capabilities** live in `msingi::source`. Each source implements them in its own `mod.rs`, next to its scraper (`impl CommitteeSource for ParliamentScraper` sits in `parliament/mod.rs`), so which traits a source offers reads off its module. A source implements the traits for the data it has and returns the shared types, so ingest code takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. When two sources offer the same data (bills from mzalendo's tracker and from Kenya Law), both implement the trait.
+- **Sources are Cargo features**: `mzalendo` (built from its `archive` and `current` halves), `parliament` and `kenya-law`, all on by default. Gate a module and its crate-root re-exports with `#[cfg(feature = "…")]`, and make the dependencies only one source needs optional on the feature that needs them (`dep:reqwest`, `dep:scraper`, `dep:pdf-inspector`, …). Traits and `SourceError` variants that only one source provides are gated the same way. `make feature-check` builds and lints each combination.
+- **Traits for capabilities** live in `msingi::source`: `TranscriptSource`, plus `HansardPdfSource` and `CommitteeSource` behind `parliament`. Each source implements them in its own `mod.rs`, next to its scraper (`impl CommitteeSource for ParliamentScraper` sits in `parliament/mod.rs`), so which traits a source offers reads off its module, and ingest takes `&impl CommitteeSource` (or `&dyn`) rather than a concrete site. Don't add a trait before something is substituted for it: a second source, or a test double. Member lists, the bill tracker and Kenya Law's listing are called on their concrete scrapers for that reason, and `Source`/`MemberSource`/`BillListSource` were removed when nothing ever called them through the trait.
 - **Fixtures** live under `crates/msingi/fixtures/<source>/` and are what the parser tests read. A fixture is a plain text file named for what it holds, **with no `.html` extension**: a saved committee page is `committees_senate`, not `committees_senate.html`, and the test reads it with `read_to_string`. Never add a `.html` fixture; the `fixtures_are_plain_text` test in `lib.rs` fails if one appears. The only non-text fixtures are the Parliament repository responses (`.json`, decoded as JSON) and the Hansard PDFs (`.pdf`, which the extractor needs as real bytes).
+- **Prompts live in `crates/msingi-ingest/prompts/`, one markdown file per prompt**, never as strings built in Rust. A file is the template as sent, with `{{placeholder}}` where the code fills it in; a line that is only a placeholder disappears when its value is empty, which is how optional lines are written. To add one, add `name.md`, list it in `TEMPLATES` in `prompt.rs` and in `prompts/README.md`, and call `crate::prompt::render` rather than a `format!`. The tests in `prompt.rs` fail when a prompt the pipeline uses has no file or a file is not embedded, and rendering panics on a placeholder the caller does not supply.
 - **Scope to what exists.** Prod holds 13th-Parliament data. Parliament's committees exist only for the sitting Parliament, so `fetch_committees` refuses any other.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `make check` | The quality gate — mirrors CI exactly: `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, `cargo test --no-fail-fast`. Run before pushing; CI runs the same three steps. |
+| `make check` | The quality gate — mirrors CI exactly: `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, `cargo test --no-fail-fast`, and `make feature-check` (every source feature builds and lints on its own and with the defaults off). Run before pushing; CI runs the same steps. |
 | `make fmt` | Fix formatting in place. |
 | `cargo build -p msingi-ingest --release` | Build the pipeline (`make build`). |
 | `cargo run -p msingi-cli -- sittings --help` | Run the CLI. |
@@ -92,7 +96,7 @@ MSINGI_TEST_DATABASE_URL=postgres://msingi:msingi@localhost:5432/msingi \
 These are the load-bearing decisions. Check them before changing ingest/store code:
 
 1. **Source routing.** Archive (`info.mzalendo.com`) serves sittings before 2013-03-28, current (`mzalendo.com`) on/after; ranges spanning the cutoff query both in parallel and merge. Routing lives in `mzalendo/unified/scraper.rs` (`ListingRoute`) and is duplicated for audit purposes in `pipeline.rs` (`sitting_source_keys`). Keep them consistent. Parliament's PDF is the main transcript source: once `parliament-sources` attaches a PDF to a sitting, `parliament-transcripts` reads the transcript from it, and a mzalendo `--refresh-existing` skips that sitting so it never takes the transcript back. mzalendo's transcript is the fallback for sittings Parliament does not list.
-2. **Canonical + source-alias identity.** `sittings`/`members` are canonical; per-source identity lives in `sitting_sources`/`member_sources`. A new URL for an existing entity must resolve to the existing canonical row — never create a second one. Identity matching prefers an external key (document id / person slug) over normalized URL. Source namespaces stay separate (archive ≠ current).
+2. **Canonical + source-alias identity.** `sittings`/`members` are canonical; per-source identity lives in `sitting_sources`/`member_sources`. A new URL for an existing entity must resolve to the existing canonical row — never create a second one. Identity matching prefers an external key (document id / person slug) over normalized URL. Source namespaces stay separate (archive ≠ current). A bill is its printed number and a similar name, never its name alone: resolve debates through `bill_identity::resolve_bill`, and keep `bill_key_of` (SQL) and `BillKey::parse` (Rust) in step. A bill's sponsor is derived from its debates' movers; never write `bills.sponsor` or `sponsor_id` directly.
 3. **Transactional reconciliation, deactivate-don't-delete.** A sitting refresh deactivates all sitting-scoped derived rows first, then writes the new snapshot, all in one transaction. Missing rows keep `active = false` (never deleted). Readers must filter on `active`.
 4. **AI summaries are never destroyed by ingestion.** Changed summary input sets `*_stale_at`; enrichment replaces the text, records the model and input hash, clears the stale flag. Inactive rows keep their summaries for audit.
 5. **Fail closed on unsupported items.** Listings that are external PDFs are recorded `unsupported_external_pdf`, make the run `partial`, and exit non-zero. Don't "fix" this by silently claiming completeness.
@@ -107,6 +111,23 @@ Ingestion and enrichment flows are documented in depth in [docs/ingestion.md](do
 - `0003_dedupe_speakers.sql` is deliberately **excluded** from the runtime list: it is a one-shot destructive dedupe. Do not re-add it.
 - Before schema or ingestion work against real data, follow the backup/migration runbook in [crates/msingi-ingest/README.md](crates/msingi-ingest/README.md#canonical-data-migration-runbook) — verified `pg_dump`, ordered additive migrations, bounded dry-run first, verification SQL before/after.
 - Local DB: `docker compose -f ../bunge-hub/compose.yml up -d --wait postgres`, then `postgres://msingi:msingi@localhost:5432/msingi`.
+
+## Use a git worktree for each task
+
+Coding agents (and people running several things at once) should work in a [git worktree](https://git-scm.com/docs/git-worktree), not in the main checkout. Give each task its own worktree and branch:
+
+```bash
+git fetch origin
+git worktree add ../msingi-<topic> -b <type>/<topic> origin/main   # e.g. ../msingi-pdf-lists, fix/pdf-lists
+cd ../msingi-<topic>
+# … work, make check, push, open the PR …
+cd ../msingi && git worktree remove ../msingi-<topic>
+```
+
+- **Why.** Two agents in one checkout switch branches under each other, mix up uncommitted changes, and rebuild `target/` while a long pipeline run is using its binary. A worktree keeps each task's branch, files and build apart. The main checkout stays on `main` for prod runs.
+- **Put worktrees next to the main checkouts**, in the same parent folder as `msingi` and `bunge-hub`, so relative paths still work: `../bunge-hub/compose.yml` for the local database and `make sync-types`.
+- **Each worktree has its own `target/`**, so the first build there takes a while. Don't point several worktrees at one `CARGO_TARGET_DIR` while they build at the same time; they wait on each other's lock.
+- **Clean up** with `git worktree remove` once the PR is merged, and `git worktree prune` for any left behind.
 
 ## Commits, PRs, CI
 

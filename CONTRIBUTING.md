@@ -31,12 +31,13 @@ Then see the [ingest README](crates/msingi-ingest/README.md) and the `Makefile` 
 
 ## Making a change
 
-1. Branch from `main` with a short descriptive name (`fix/…`, `feat/…`, `docs/…`).
+1. Branch from `main` with a short descriptive name (`fix/…`, `feat/…`, `docs/…`). Coding agents should do this in a git worktree of their own, next to the main checkout; see [Use a git worktree for each task](AGENTS.md#use-a-git-worktree-for-each-task).
 2. Keep the change focused. One concern per PR is easier to review and to revert.
 3. Add or extend tests in kind:
    - parser changes get a saved page in `crates/msingi/fixtures/` (a plain text file, with no `.html` extension) and a test against it, never a live request;
    - pipeline accounting, reconciliation and source identity changes extend the unit tests in `pipeline.rs` and `store.rs`;
-   - database behaviour goes in the `#[ignore]`d integration tests under `crates/msingi-ingest/tests/`.
+   - database behaviour goes in the `#[ignore]`d integration tests under `crates/msingi-ingest/tests/`;
+   - changes to a model prompt go in its file in `crates/msingi-ingest/prompts/`, which the code fills in through `crate::prompt::render` — never a prompt string built in Rust.
 4. A new migration goes in `crates/msingi-ingest/migrations/`, must be idempotent, and must be added to the `MIGRATIONS` list in `postgres.rs`.
 5. A change to the transcript structs is not done until the TypeScript bindings are regenerated and committed (`cargo test` regenerates them).
 6. Update the docs that describe what you changed (`docs/`, crate READMEs, `AGENTS.md`).

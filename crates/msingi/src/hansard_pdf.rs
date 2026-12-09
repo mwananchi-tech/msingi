@@ -10,11 +10,10 @@ use regex::Regex;
 
 use serde::{Deserialize, Serialize};
 
-// The transcript types are still mzalendo's current-site shapes, which the
-// unified types convert from. Shared transcript types come with #132.
-use crate::mzalendo::current::types::{
-    Contribution, HansardSection, HansardSitting, HansardSubsection, House,
-};
+// The transcript is built in the current site's shapes, which the unified
+// types convert from; they are shared with the PDF reader via `transcript`.
+use crate::transcript::{Contribution, HansardSection, HansardSitting, HansardSubsection};
+use crate::types::House;
 
 /// What a Hansard PDF's first page says about its sitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,34 +31,47 @@ static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid PDF date regex")
 });
+/// The running header on every transcript page: "June 7, 2023 NATIONAL
+/// ASSEMBLY DEBATES" (Senate style) or "7th June 2023 NATIONAL ASSEMBLY
+/// DEBATES" (National Assembly style).
+static RUNNING_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s*(\d{4})|(\d{1,2})\s*(?:st|nd|rd|th)?\s+(January|February|March|April|May|June|July|August|September|October|November|December),?\s*(\d{4}))\s+(?:NATIONAL\s+ASSEMBLY|SENATE|PARLIAMENT)\s+DEBATES",
+    )
+    .expect("valid running header regex")
+});
 static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)The (?:House|Senate) met (?:at|in)(?:[^\n\d]{0,120}\bat)?\s+(\d{1,2})[.:](\d{2})\s*([ap])\.?m\.?",
+        r"(?i)(?:The (?:House|Senate)|Parliament) met (?:at|in)(?:[^\n\d]{0,120}\bat)?\s+(\d{1,2})[.:](\d{2})\s*([ap])\.?m\.?",
     )
     .expect("valid PDF time regex")
 });
+/// The cover of a joint sitting of both Houses.
+static JOINT_SITTING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bJOINT\s+SITTING\s+OF\s+(?:THE\s+)?NATIONAL\s+ASSEMBLY\s+AND\s+(?:THE\s+)?SENATE\b",
+    )
+    .expect("valid joint sitting regex")
+});
 static SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The Chairperson)[^:]{0,150}):\s*(?P<content>.*)$",
+        r"^(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The (?:Temporary )?Chairperson)[^:]{0,150}):\s*(?P<content>.*)$",
     )
     .expect("valid PDF speaker regex")
 });
 static MARKED_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The Chairperson)[^*:\n]{0,150})\*\*(?P<suffix>\s*\([^:\n]{0,100}\))?:",
+        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The (?:Temporary )?Chairperson)[^*:\n]{0,150})\*\*(?P<suffix>\s*\([^:*\n]{0,100}\))?(?:\*\*)?:",
     )
     .expect("valid marked speaker regex")
 });
 static MARKED_SPEAKER_INNER_COLON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The Chairperson)[^*:\n]{0,150}):\*\*",
+        r"\*\*(?P<speaker>(?:Hon\. |Sen\.? |The (?:Deputy |Temporary )?Speaker|An Hon\. Member|The (?:Temporary )?Chairperson)[^*:\n]{0,150}):\*\*",
     )
     .expect("valid marked speaker regex")
 });
-static MALFORMED_MARKED_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\*\*(?P<speaker>The (?:Deputy |Temporary )?Speaker \(\*\*Hon\.[^:\n]{0,100}\)):")
-        .expect("valid malformed marked speaker regex")
-});
+
 static MARKED_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\*\*(?P<heading>[A-Z][A-Z0-9 &'(),./-]{2,150})\*\*")
         .expect("valid marked heading regex")
@@ -86,15 +98,25 @@ static MARKED_OLD_ASKED_RE: LazyLock<Regex> = LazyLock::new(|| {
 // "**The Deputy Prime Minister and Minister for**\n**Finance** (Dr. Oburu):".
 static MARKED_SPLIT_OFFICE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"\*\*(?P<first>The [^*\n]{{3,150}})\*\*[ \t]*\n?[ \t]*\*\*(?P<second>[^*\n]{{1,120}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.)\s[^():\n]{{1,80}}\)):"
+        r"\*\*(?P<first>The [^*\n]{{3,150}})\*\*[ \t]*\n?[ \t]*\*\*(?P<second>[^*\n]{{1,120}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^():\n]{{1,80}}\)):"
     ))
     .expect("valid split office regex")
 });
 static MARKED_OFFICE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"\*\*(?P<office>The [^*:\n]{{3,200}})\*\*(?P<suffix>\s*\((?:{OLD_TITLE}|Hon\.)\s[^():\n]{{1,80}}\)):"
+        r"\*\*(?P<office>The [^*:\n]{{3,200}})\*\*(?P<suffix>,?\s*\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^:*\n]{{1,80}}?\))(?:\*\*)?:"
     ))
     .expect("valid office regex")
+});
+// An office whose bold run closes inside the bracket, as in quick
+// question-and-answer exchanges: "**The Counsel for the Deputy Governor
+// (**Mr. Katwa Kigen):" or "**The Deputy Speaker (**Sen. Kathuri):". It
+// may come mid-paragraph, right after the previous speaker's answer (#177).
+static MALFORMED_MARKED_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\*\*(?P<office>The [^*:(\n]{{2,200}}?)\s*\(\*\*(?P<name>(?:{OLD_TITLE}|Hon\.|Sen\.)\s[^():*\n]{{1,80}})\):"
+    ))
+    .expect("valid malformed marked speaker regex")
 });
 // The same labels once on a line of their own. A member's name is a few
 // capitalised words, so "Mr. Speaker, Sir, as amended, the Motion reads:"
@@ -107,7 +129,7 @@ static OLD_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static OFFICE_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?P<speaker>The [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.)\s[^():]{{1,80}}\))\s*:\s*(?P<content>.*)$"
+        r"^(?P<speaker>(?:The|(?:His|Her) Excellency the) [A-Z][^:()]{{2,180}}\((?:{OLD_TITLE}|Hon\.|Sen\.)\s[^:]{{1,80}}?\))\s*:\s*(?P<content>.*)$"
     ))
     .expect("valid office speaker regex")
 });
@@ -159,16 +181,26 @@ pub async fn extract_text(pdf: Vec<u8>) -> Result<String, PdfError> {
     Ok(text)
 }
 
+/// The session a sitting that started at `time` belongs to: before noon is
+/// the morning sitting, before 5 p.m. the afternoon, later the evening.
+///
+/// A transcript's start time is the most reliable session label there is.
+/// mzalendo titles the National Assembly's 9.30 a.m. Wednesday and Thursday
+/// sittings "Afternoon Sitting", and Parliament's file names leave the
+/// session out as often as not (#202).
+pub fn session_from_start_time(time: NaiveTime) -> &'static str {
+    match time.hour() {
+        0..12 => "Morning Sitting",
+        12..17 => "Afternoon Sitting",
+        _ => "Evening Sitting",
+    }
+}
+
 pub fn parse_sitting(text: &str, pdf_url: &str) -> Result<HansardSitting, PdfError> {
     let house = parse_house(text)?;
     let (date, day_of_week) = parse_date(text)?;
     let time = parse_time(text)?;
-    let session_type = match time.map(|value| value.hour()) {
-        Some(hour) if hour < 12 => "Morning Sitting",
-        Some(_) => "Afternoon Sitting",
-        None => "Sitting",
-    }
-    .to_owned();
+    let session_type = time.map_or("Sitting", session_from_start_time).to_owned();
     let sections = parse_sections(&extract_blocks(text));
 
     validate_sections(&sections)?;
@@ -200,6 +232,20 @@ pub fn parse_cover(text: &str) -> Result<HansardPdfCover, PdfError> {
 }
 
 fn parse_house(text: &str) -> Result<House, PdfError> {
+    // A joint sitting's cover says "JOINT SITTING OF THE NATIONAL ASSEMBLY
+    // AND THE SENATE", often split over two lines, and its running header
+    // may still name one House ("NATIONAL ASSEMBLY DEBATES"). Look for it
+    // first, in the opening lines only, so a regular sitting that mentions a
+    // past joint sitting is not taken for one.
+    let opening: String = text
+        .lines()
+        .take(40)
+        .map(clean_markdown_line)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if JOINT_SITTING_RE.is_match(&opening) {
+        return Ok(House::Joint);
+    }
     for line in text.lines() {
         match clean_markdown_line(line).as_str() {
             "NATIONAL ASSEMBLY" | "THE NATIONAL ASSEMBLY" => {
@@ -221,6 +267,9 @@ fn parse_house(text: &str) -> Result<House, PdfError> {
 /// then parses. If no candidate validates, the first candidate's error is
 /// reported, so single-candidate behaviour is unchanged.
 fn parse_date(text: &str) -> Result<(NaiveDate, String), PdfError> {
+    if let Some(date) = running_header_date(text) {
+        return Ok((date, weekday_name(date).to_owned()));
+    }
     let mut first_invalid = None;
     for captures in DATE_RE.captures_iter(text) {
         match date_from_captures(&captures) {
@@ -229,6 +278,50 @@ fn parse_date(text: &str) -> Result<(NaiveDate, String), PdfError> {
         }
     }
     Err(first_invalid.unwrap_or(PdfError::MissingField("date")))
+}
+
+/// The date the running page headers carry, when they agree on one.
+///
+/// Parliament builds each Hansard PDF from the last one, and its cover is
+/// where a stale date survives: the National Assembly's "7th June 2023 (P)"
+/// is cover-dated "Tuesday, 7th June 2023" (a Wednesday) and the Senate's
+/// "Thursday, 14th March, 2024 (1)" is cover-dated 29 February. The header
+/// on every page is right in every such PDF seen so far, so the commonest
+/// header date wins. A tie between two dates is not trusted.
+fn running_header_date(text: &str) -> Option<NaiveDate> {
+    let mut counts: std::collections::HashMap<NaiveDate, usize> = std::collections::HashMap::new();
+    for captures in RUNNING_HEADER_RE.captures_iter(text) {
+        let (month, day, year) = match captures.get(1) {
+            Some(month) => (month.as_str(), &captures[2], &captures[3]),
+            None => (&captures[5], &captures[4], &captures[6]),
+        };
+        let date = crate::dates::month_number(month).and_then(|month| {
+            NaiveDate::from_ymd_opt(year.parse().ok()?, month, day.parse().ok()?)
+        });
+        if let Some(date) = date {
+            *counts.entry(date).or_default() += 1;
+        }
+    }
+    let mut ranked: Vec<(NaiveDate, usize)> = counts.into_iter().collect();
+    ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    match ranked.as_slice() {
+        [] => None,
+        [(date, _)] => Some(*date),
+        [(date, top), (_, next), ..] => (top > next).then_some(*date),
+    }
+}
+
+fn weekday_name(date: NaiveDate) -> &'static str {
+    use chrono::Datelike;
+    match date.weekday() {
+        chrono::Weekday::Mon => "Monday",
+        chrono::Weekday::Tue => "Tuesday",
+        chrono::Weekday::Wed => "Wednesday",
+        chrono::Weekday::Thu => "Thursday",
+        chrono::Weekday::Fri => "Friday",
+        chrono::Weekday::Sat => "Saturday",
+        chrono::Weekday::Sun => "Sunday",
+    }
 }
 
 fn date_from_captures(captures: &regex::Captures<'_>) -> Result<(NaiveDate, String), PdfError> {
@@ -318,8 +411,11 @@ fn extract_blocks(text: &str) -> Vec<String> {
 
             let line_is_heading = is_heading(line);
             let line_starts_speaker = split_speaker(line).is_some();
-            let line_starts_note = line.starts_with('(') || line.starts_with('[');
+            let line_starts_item = LIST_ITEM_RE.is_match(line);
+            let line_starts_note =
+                !line_starts_item && (line.starts_with('(') || line.starts_with('['));
             if line_starts_speaker
+                || line_starts_item
                 || (line_is_heading && !current_is_heading)
                 || (line_starts_note && !current_is_note)
                 || (current_is_heading && !line_is_heading)
@@ -359,6 +455,10 @@ fn is_sitting_start(line: &str) -> bool {
         "The House met in",
         "The Senate met at",
         "The Senate met in",
+        // A joint sitting of both Houses: "(Parliament met at 2.52 p.m. in
+        // the National Assembly Chamber)".
+        "Parliament met at",
+        "Parliament met in",
     ]
     .iter()
     .any(|marker| line.contains(marker))
@@ -376,7 +476,10 @@ fn normalize(text: &str) -> String {
 }
 
 fn prepare_markdown(markdown: &str) -> String {
-    let without_superscript_tags = SUPERSCRIPT_TAG_RE.replace_all(markdown, "");
+    // A label's closing bracket and colon set in bold on their own, as in
+    // "**The Speaker** (Hon. Kingi**):**", reads as the plain "(Hon. Kingi):".
+    let markdown = markdown.replace("**):**", "):");
+    let without_superscript_tags = SUPERSCRIPT_TAG_RE.replace_all(&markdown, "");
     let with_split_offices = MARKED_SPLIT_OFFICE_RE
         .replace_all(
             &without_superscript_tags,
@@ -393,7 +496,7 @@ fn prepare_markdown(markdown: &str) -> String {
         .replace_all(&with_old_questions, "\n${speaker}:\n")
         .into_owned();
     let with_malformed_speakers = MALFORMED_MARKED_SPEAKER_RE
-        .replace_all(&with_old_speakers, "\n${speaker}:\n")
+        .replace_all(&with_old_speakers, "\n${office} (${name}):\n")
         .into_owned();
     let with_inner_colons = MARKED_SPEAKER_INNER_COLON_RE
         .replace_all(&with_malformed_speakers, "\n${speaker}:\n")
@@ -472,6 +575,8 @@ fn is_major_heading(text: &str) -> bool {
             | "COMMITTEE OF THE WHOLE"
             | "COMMITTEE OF THE WHOLE HOUSE"
             | "ADJOURNMENT"
+            // A joint sitting's address by the President.
+            | "PRESIDENTIAL ADDRESS"
     )
 }
 
@@ -480,14 +585,39 @@ fn split_speaker(text: &str) -> Option<(&str, &str)> {
         .captures(text)
         .or_else(|| OLD_SPEAKER_RE.captures(text))
         .or_else(|| OFFICE_SPEAKER_RE.captures(text))?;
-    Some((
-        captures.name("speaker")?.as_str().trim(),
-        captures.name("content")?.as_str().trim(),
-    ))
+    let speaker = captures.name("speaker")?.as_str().trim();
+    // Speech that opens with a title and has a colon later, such as "Hon.
+    // Members, the results are as follows:", is not a label. A label never
+    // runs on into a clause after a comma or past a question or exclamation.
+    if NOT_A_LABEL_RE.is_match(speaker) {
+        return None;
+    }
+    Some((speaker, captures.name("content")?.as_str().trim()))
 }
 
+static NOT_A_LABEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r",\s+[a-z]|[?!]\s").expect("valid not-a-label regex"));
+
+// A numbered or lettered item, as in "(a) by deleting subclause (2)" or
+// "(iv) the Controller of Budget": part of the speech, though it opens with a
+// bracket the way a procedural note such as "(Applause)" does (#40).
+static LIST_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\((?:\d{1,3}|[a-z]{1,3}|[ivxlIVXL]{1,6}|[A-Z])\)(?:\s|$)")
+        .expect("valid list item regex")
+});
+
 fn is_procedural_note(text: &str) -> bool {
-    (text.starts_with('(') && text.ends_with(')')) || (text.starts_with('[') && text.ends_with(']'))
+    !LIST_ITEM_RE.is_match(text)
+        && ((text.starts_with('(') && text.ends_with(')'))
+            || (text.starts_with('[') && text.ends_with(']')))
+}
+
+/// Whether a block is only a date, like a page header's "Thursday, 9th
+/// November 2023", with nothing else around it.
+fn is_bare_date(block: &str) -> bool {
+    DATE_RE.find(block).is_some_and(|date| {
+        block[..date.start()].trim().is_empty() && block[date.end()..].trim().is_empty()
+    })
 }
 
 fn parse_sections(blocks: &[String]) -> Vec<HansardSection> {
@@ -497,7 +627,10 @@ fn parse_sections(blocks: &[String]) -> Vec<HansardSection> {
     let mut contribution: Option<Contribution> = None;
 
     for block in blocks {
-        if block == "THE HANSARD" || DATE_RE.is_match(block) {
+        // A page's running header: the bare date or "THE HANSARD". Speech
+        // that mentions a date, as in "the House stands adjourned until
+        // Tuesday, 14th November 2023", is kept.
+        if block == "THE HANSARD" || is_bare_date(block) {
             continue;
         }
         if is_heading(block) {
@@ -809,6 +942,99 @@ Petition.
         assert!(cover.start_time.is_some());
     }
 
+    #[tokio::test]
+    async fn joint_sittings_are_read_as_joint() {
+        // The State of the Nation address, 9 November 2023: "PARLIAMENT OF
+        // KENYA / JOINT SITTING OF THE NATIONAL / ASSEMBLY AND THE SENATE",
+        // and "Parliament met at 2.52 p.m.".
+        let bytes = std::fs::read("fixtures/parliament/hansard_pdf_joint_sitting_2023.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let cover = parse_cover(&text).unwrap();
+        assert_eq!(cover.house, House::Joint);
+        assert_eq!(cover.date.to_string(), "2023-11-09");
+        assert_eq!(
+            cover.start_time,
+            NaiveTime::from_hms_opt(14, 52, 0),
+            "\"Parliament met at 2.52 p.m.\" is the start time"
+        );
+        let sitting = parse_sitting(&text, "https://www.parliament.go.ke/x.pdf").unwrap();
+        assert_eq!(sitting.house, House::Joint);
+        assert!(!sitting.sections.is_empty());
+
+        // 29 September 2022: the running header says "NATIONAL ASSEMBLY
+        // DEBATES", but the cover is a joint sitting's.
+        let bytes = std::fs::read("fixtures/parliament/hansard_pdf_joint_sitting_2022.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let cover = parse_cover(&text).unwrap();
+        assert_eq!(cover.house, House::Joint);
+        assert_eq!(cover.date.to_string(), "2022-09-29");
+        assert_eq!(cover.start_time, NaiveTime::from_hms_opt(15, 5, 0));
+        let sitting = parse_sitting(&text, "https://www.parliament.go.ke/y.pdf").unwrap();
+        assert_eq!(sitting.house, House::Joint);
+        assert_eq!(sitting.session_type, "Afternoon Sitting");
+    }
+
+    #[tokio::test]
+    async fn a_joint_sitting_keeps_the_presidents_address_and_dated_speech() {
+        let bytes = std::fs::read("fixtures/parliament/hansard_pdf_joint_sitting_2023.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let sitting = parse_sitting(&text, "https://www.parliament.go.ke/x.pdf").unwrap();
+
+        // "His Excellency the President (Hon. (Dr) William Ruto):" names the
+        // speaker, and the address is a section of its own.
+        let address = sitting
+            .sections
+            .iter()
+            .find(|section| section.section_type == "PRESIDENTIAL ADDRESS")
+            .expect("a PRESIDENTIAL ADDRESS section");
+        let speech = &address.subsections[0].contributions[0];
+        assert_eq!(
+            speech.speaker_name,
+            "His Excellency the President (Hon. (Dr) William Ruto)"
+        );
+        assert!(
+            speech
+                .content
+                .starts_with("Thank you very much, Hon. Members.")
+        );
+        assert!(speech.content.len() > 40_000);
+
+        // The Speakers' closing turns name the next sitting's date, and are
+        // kept rather than read as a page header.
+        let adjournment = sitting
+            .sections
+            .iter()
+            .find(|section| section.section_type == "ADJOURNMENT")
+            .expect("an ADJOURNMENT section");
+        assert!(adjournment.contributions.iter().any(|c| c.speaker_name
+            == "The Speaker of the Senate (Hon. Amason Kingi)"
+            && c.content.contains("Hon. Members, please, be upstanding.")));
+        assert!(adjournment.contributions.iter().any(|c| {
+            c.content
+                .contains("stands adjourned until Tuesday, 14th November 2023")
+        }));
+    }
+
+    #[test]
+    fn only_a_bare_date_is_a_page_header() {
+        assert!(is_bare_date("Thursday, 9th November 2023"));
+        assert!(is_bare_date(" Tuesday, 14th November, 2023 "));
+        assert!(!is_bare_date(
+            "Hon. Members, the National Assembly now stands adjourned until Tuesday, 14th November 2023 at 2.30 p.m."
+        ));
+    }
+
+    #[test]
+    fn a_regular_sitting_is_not_a_joint_one() {
+        assert_eq!(
+            parse_house("NATIONAL ASSEMBLY\nTHE HANSARD\nThe House met at 2.30 p.m.").unwrap(),
+            House::NationalAssembly
+        );
+    }
+
     fn contributions(sitting: &HansardSitting) -> Vec<&Contribution> {
         sitting
             .sections
@@ -893,6 +1119,46 @@ Petition.
         }
     }
 
+    #[tokio::test]
+    async fn keeps_numbered_items_in_the_speech() {
+        // The 2009 sitting's Committee of the Whole House reads amendments
+        // item by item: "(a) by deleting paragraph (a) of subsection (2)".
+        let bytes = std::fs::read("fixtures/current/hansard_pdf_national_assembly_2009.pdf")
+            .expect("fixture PDF must be readable");
+        let text = extract_text(bytes).await.unwrap();
+        let sitting = parse_sitting(&text, "https://hansardna.parliament.go.ke/x").unwrap();
+        let contributions = contributions(&sitting);
+
+        let filed_as_notes: Vec<&str> = contributions
+            .iter()
+            .flat_map(|c| c.procedural_notes.iter())
+            .map(String::as_str)
+            .filter(|note| LIST_ITEM_RE.is_match(note))
+            .collect();
+        assert!(
+            filed_as_notes.is_empty(),
+            "items filed as notes: {filed_as_notes:?}"
+        );
+        assert!(contributions.iter().any(|c| {
+            c.content
+                .contains("(a) by deleting paragraph (a) of subsection (2)")
+        }));
+    }
+
+    #[test]
+    fn tells_numbered_items_from_procedural_notes() {
+        assert!(is_procedural_note("(Applause)"));
+        assert!(is_procedural_note("(Question put and agreed to)"));
+        assert!(is_procedural_note(
+            "[The Speaker (Hon. Kingi) left the Chair]"
+        ));
+        assert!(!is_procedural_note("(b) by deleting sub-clause (2)"));
+        assert!(!is_procedural_note("(iv) the Controller of Budget (CoB)"));
+        assert!(!is_procedural_note(
+            "(12) Hon. James Namatsi, Speaker. (Applause)"
+        ));
+    }
+
     #[test]
     fn a_bill_heading_may_print_its_number_in_mixed_case() {
         assert!(is_heading(
@@ -947,6 +1213,55 @@ Petition.
     }
 
     #[test]
+    fn splits_turns_whose_label_closes_its_bold_inside_the_bracket() {
+        // The Senate's impeachment hearing of 14 March 2024 (#177): each
+        // question follows the witness's answer on the same line, and the
+        // bold run of counsel's label ends inside the bracket.
+        let markdown = "**Mr. David Haggai Oyagi**: Yes, I know. **The Counsel for the Deputy Governor (**Mr. Katwa Kigen): Since when? **Mr. David Haggai Oyagi**: This morning. **The Deputy Speaker (**Sen. Kathuri): Order! **The Speaker** (Hon. Kingi)**:** Counsel, proceed. **The Senate Majority Leader** (Sen. Cheruiyot): Thank you. **The Temporary Chairperson** (Sen. Mumma): Proceed. **The Speaker** (Hon. Kingi**):** Next Order. **The Temporary Chairperson** (Sen. Wakili Sigei): Hon. Members, the results are as follows: AYES 32. **The Speaker** (Hon. Kingi): Hon. Cabinet Secretary, proceed. **The Cabinet Secretary for Interior and National Administration**, (Hon. (Prof.) (Kithure Kindiki): Mr. Speaker, Sir.";
+        let text = prepare_markdown(markdown);
+        let blocks: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let sections = parse_sections(&blocks);
+        let turns: Vec<(&str, &str)> = sections
+            .iter()
+            .flat_map(|section| section.contributions.iter())
+            .map(|c| (c.speaker_name.as_str(), c.content.as_str()))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                ("Mr. David Haggai Oyagi", "Yes, I know."),
+                (
+                    "The Counsel for the Deputy Governor (Mr. Katwa Kigen)",
+                    "Since when?"
+                ),
+                ("Mr. David Haggai Oyagi", "This morning."),
+                ("The Deputy Speaker (Sen. Kathuri)", "Order!"),
+                ("The Speaker (Hon. Kingi)", "Counsel, proceed."),
+                ("The Senate Majority Leader (Sen. Cheruiyot)", "Thank you."),
+                ("The Temporary Chairperson (Sen. Mumma)", "Proceed."),
+                ("The Speaker (Hon. Kingi)", "Next Order."),
+                (
+                    "The Temporary Chairperson (Sen. Wakili Sigei)",
+                    "Hon. Members, the results are as follows: AYES 32."
+                ),
+                (
+                    "The Speaker (Hon. Kingi)",
+                    "Hon. Cabinet Secretary, proceed."
+                ),
+                (
+                    "The Cabinet Secretary for Interior and National Administration, (Hon. (Prof.) (Kithure Kindiki)",
+                    "Mr. Speaker, Sir."
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn prepare_markdown_strips_superscript_html_tags() {
         assert_eq!(
             prepare_markdown("12<sup>th</sup> November 2026"),
@@ -967,6 +1282,32 @@ Petition.
         let (date, day_of_week) = parse_date(text).unwrap();
         assert_eq!(date.to_string(), "2026-08-05");
         assert_eq!(day_of_week, "Wednesday");
+    }
+
+    #[test]
+    fn the_running_header_date_beats_a_stale_cover() {
+        // Parliament's "Thursday, 14th March, 2024 at 2.30 p.m. (1)" Senate
+        // PDF: the cover kept the 29 February template's date, the pages say
+        // 14 March, and the transcript is 14 March's.
+        let text = "THE SENATE\nTHE HANSARD\nThursday, 29th February, 2024\n\
+                    The House met at 2.30 p.m.\n\u{c}\
+                    March 14, 2024 SENATE DEBATES 2\nbody\n\u{c}\
+                    March 14, 2024 SENATE DEBATES 3\nbody\n\u{c}\
+                    March 14, 2024 SENATE DEBATES 4\nnext sitting on Thursday, 21st March, 2024";
+        let (date, day_of_week) = parse_date(text).unwrap();
+        assert_eq!(date.to_string(), "2024-03-14");
+        assert_eq!(day_of_week, "Thursday");
+        // The National Assembly's header puts the day first.
+        let text = "Tuesday, 7th June 2023\n7th June 2023 NATIONAL ASSEMBLY DEBATES 2\n\
+                    7th June 2023 NATIONAL ASSEMBLY DEBATES 3";
+        assert_eq!(parse_date(text).unwrap().0.to_string(), "2023-06-07");
+    }
+
+    #[test]
+    fn headers_that_disagree_evenly_fall_back_to_the_cover() {
+        let text = "Wednesday, 5th August 2026\n\
+                    August 5, 2026 SENATE DEBATES 2\nAugust 6, 2026 SENATE DEBATES 3";
+        assert_eq!(parse_date(text).unwrap().0.to_string(), "2026-08-05");
     }
 
     #[test]

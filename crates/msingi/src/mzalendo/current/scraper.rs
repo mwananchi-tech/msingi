@@ -139,14 +139,20 @@ impl CurrentScraper {
         let text = pdf::extract_text(pdf_bytes).await?;
         let mut sitting = pdf::parse_sitting(&text, &pdf_url)?;
         if let Some(identity) = page_identity {
-            if identity.house != sitting.house || identity.date != sitting.date {
+            // mzalendo files a joint sitting of both Houses under one House;
+            // its PDF says it is joint, and that is what it is stored as.
+            let house_agrees = identity.house == sitting.house || sitting.house == House::Joint;
+            if !house_agrees || identity.date != sitting.date {
                 return Err(PdfError::Validation(format!(
                     "Mzalendo listing identifies {:?} {}, but PDF identifies {:?} {}",
                     identity.house, identity.date, sitting.house, sitting.date
                 ))
                 .into());
             }
-            if !identity.session_type.is_empty() {
+            // The PDF's start time decides the session; mzalendo's title
+            // only fills in when the PDF gives none. mzalendo titles the
+            // National Assembly's 9.30 a.m. sittings "Afternoon" (#202).
+            if sitting.time.is_none() && !identity.session_type.is_empty() {
                 sitting.session_type = identity.session_type;
             }
             sitting.summary = identity.summary;
