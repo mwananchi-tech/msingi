@@ -99,7 +99,8 @@ fn fold_accent(c: char) -> char {
 
 /// Whether two name words are one spelt two ways: equal, or, for words of
 /// five letters or more, one letter added, dropped or changed ("Phylis" and
-/// "Phyllis", "Aladwa" and "Aldwa").
+/// "Phyllis", "Aladwa" and "Aldwa"), or two neighbouring letters swapped
+/// ("Sunkuyia" and "Sunkuiya").
 fn same_word(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -107,6 +108,16 @@ fn same_word(a: &str, b: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     if a.len().min(b.len()) < 5 || a.len().abs_diff(b.len()) > 1 {
         return false;
+    }
+    if a.len() == b.len() {
+        let differ: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        if let [i, j] = differ.as_slice()
+            && *j == i + 1
+            && a[*i] == b[*j]
+            && a[*j] == b[*i]
+        {
+            return true;
+        }
     }
     // One edit at most: skip the common prefix and suffix and see what is
     // left.
@@ -134,7 +145,9 @@ fn words_covered(fewer: &BTreeSet<String>, more: &BTreeSet<String>) -> bool {
     )
 }
 
-/// A member of a House, as the matcher sees them.
+/// A member of a House, as the matcher sees them. A member may appear more
+/// than once, under each spelling we know: the member list's, and the ones
+/// Hansard's speakers linked to them use.
 #[derive(Debug, Clone)]
 pub struct HouseMember {
     pub id: Uuid,
@@ -164,23 +177,25 @@ impl MemberMatcher {
             return None;
         }
         let same_house = || self.members.iter().filter(move |(h, _, _)| *h == house);
-        let exact: Vec<Uuid> = same_house()
-            .filter(|(_, member, _)| *member == words)
-            .map(|(_, _, id)| *id)
-            .collect();
+        let exact = distinct(
+            same_house()
+                .filter(|(_, member, _)| *member == words)
+                .map(|(_, _, id)| *id),
+        );
         if let [id] = exact.as_slice() {
             return Some(*id);
         }
         if exact.len() > 1 {
             return None;
         }
-        let close: Vec<Uuid> = same_house()
-            .filter(|(_, member, _)| {
-                member.intersection(&words).count() >= 2
-                    && (member.is_subset(&words) || words.is_subset(member))
-            })
-            .map(|(_, _, id)| *id)
-            .collect();
+        let close = distinct(
+            same_house()
+                .filter(|(_, member, _)| {
+                    member.intersection(&words).count() >= 2
+                        && (member.is_subset(&words) || words.is_subset(member))
+                })
+                .map(|(_, _, id)| *id),
+        );
         match close.as_slice() {
             [id] => return Some(*id),
             [_, _, ..] => return None,
@@ -188,22 +203,32 @@ impl MemberMatcher {
         }
         // Last, allow a letter's difference in long words, still requiring
         // two words and a single candidate.
-        let spelt: Vec<Uuid> = same_house()
-            .filter(|(_, member, _)| {
-                let (fewer, more) = if member.len() <= words.len() {
-                    (member, &words)
-                } else {
-                    (&words, member)
-                };
-                fewer.len() >= 2 && words_covered(fewer, more)
-            })
-            .map(|(_, _, id)| *id)
-            .collect();
+        let spelt = distinct(
+            same_house()
+                .filter(|(_, member, _)| {
+                    let (fewer, more) = if member.len() <= words.len() {
+                        (member, &words)
+                    } else {
+                        (&words, member)
+                    };
+                    fewer.len() >= 2 && words_covered(fewer, more)
+                })
+                .map(|(_, _, id)| *id),
+        );
         match spelt.as_slice() {
             [id] => Some(*id),
             _ => None,
         }
     }
+}
+
+/// The members a match found, each once: one member's two spellings are
+/// one candidate, not two.
+fn distinct(ids: impl Iterator<Item = Uuid>) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = ids.collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// What one refresh did.
@@ -454,6 +479,8 @@ mod tests {
             Some(Uuid::from_u128(14))
         );
         assert!(same_word("ferdinard", "ferdinand"));
+        assert!(same_word("sunkuyia", "sunkuiya"));
+        assert!(!same_word("sunkuyia", "sunkiuya"));
         assert!(!same_word("kibet", "kiprop"));
         assert!(!same_word("ali", "alu"));
     }
@@ -473,6 +500,29 @@ mod tests {
             m.find(House::Senate, "Sen. Olekina Ledama Nkoitiko"),
             Some(Uuid::from_u128(8))
         );
+    }
+
+    #[test]
+    fn a_member_matches_by_the_name_hansard_uses_for_them() {
+        // Our member list spells him "Julius Kipbirwot Meli"; Parliament's
+        // committee pages print "MELLY, JULIUS KIPBIWOTT", and Hansard
+        // names him "Hon. Julius Melly".
+        let m = MemberMatcher::new(&[
+            member(1, House::NationalAssembly, "Julius Kipbirwot Meli"),
+            member(1, House::NationalAssembly, "Hon. Julius Melly"),
+            member(2, House::NationalAssembly, "Julius Kimani"),
+        ]);
+        let na = House::NationalAssembly;
+        assert_eq!(
+            m.find(na, "HON. MELLY, JULIUS KIPBIWOTT"),
+            Some(Uuid::from_u128(1))
+        );
+        assert_eq!(
+            m.find(na, "Hon. Kibiwot, Julius Melly"),
+            Some(Uuid::from_u128(1))
+        );
+        // Both spellings match an exact name; still one member.
+        assert_eq!(m.find(na, "Julius Melly"), Some(Uuid::from_u128(1)));
     }
 
     #[test]
