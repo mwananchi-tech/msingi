@@ -31,4 +31,4 @@ Each source keeps its own identity namespace. Canonical sittings and members are
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [AI policy](AI_POLICY.md) first. The code is licensed under the [GPL-3.0](LICENSE); the data it collects is not (see [DATA_LICENSING.md](DATA_LICENSING.md)).
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [AI policy](AI_POLICY.md) first. The code is licensed under the [GPL-3.0](LICENSE), except the MCP server (`crates/msingi-mcp`), which is [AGPL-3.0](crates/msingi-mcp/LICENSE). The data it collects is not (see [DATA_LICENSING.md](DATA_LICENSING.md)).
