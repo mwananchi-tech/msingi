@@ -69,6 +69,35 @@ enum Command {
     /// sittings that then share a House, day and session into one (#202).
     /// Needs no LLM.
     FixSessions(FixSessionsCmd),
+    /// Give every bill its own page and every page one bill: split pages
+    /// that held several bills of one name, gather a bill spread over
+    /// several pages, and take each sponsor from the bill's movers (#213).
+    /// Reads the stored transcripts; needs no LLM.
+    FixBills(FixBillsCmd),
+}
+
+#[derive(Args)]
+struct FixBillsCmd {
+    /// List what would change without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl FixBillsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        match store.fix_bills(self.dry_run).await {
+            Ok(report) => {
+                for line in &report.details {
+                    log::info!("fix-bills: {line}");
+                }
+                log::info!("fix-bills: {report}");
+            }
+            Err(error) => {
+                log::error!("fix-bills failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -2031,6 +2060,7 @@ async fn main() {
         Command::ParliamentSources(cmd) => cmd.run(&store).await,
         Command::MergeJointSittings(cmd) => cmd.run(&store).await,
         Command::FixSessions(cmd) => cmd.run(&store).await,
+        Command::FixBills(cmd) => cmd.run(&store).await,
         Command::ParliamentTranscripts(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)

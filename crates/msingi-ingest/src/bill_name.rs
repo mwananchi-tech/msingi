@@ -412,7 +412,7 @@ const FILLERS: &[&str] = &[
 
 /// Compare names by their content words, ignoring procedural and grammatical
 /// filler and plural endings.
-fn content_words(name: &str) -> Vec<String> {
+pub(crate) fn content_words(name: &str) -> Vec<String> {
     let cleaned = strip_leading_the(strip_procedural_prefixes(name)).to_lowercase();
     // "co-ordination" and "coordination" are the same word.
     let cleaned = join_split_hyphens(&cleaned).replace('-', "");
@@ -454,8 +454,13 @@ pub fn similar_bill_names(a: &str, b: &str) -> bool {
     shared * 10 >= smaller * 6
 }
 
-/// A bill's printed number reduced to letters and digits, for comparison.
+/// A bill's printed number reduced to its House, number and year ("Senate
+/// Bills No.12" and "Senate Bill No. 12" agree), or failing that to letters
+/// and digits, for comparison.
 fn number_key(number: &str) -> Option<String> {
+    if let Some(key) = crate::bill_identity::BillKey::parse(number) {
+        return Some(key.to_string());
+    }
     let key = number
         .to_lowercase()
         .chars()

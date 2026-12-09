@@ -157,9 +157,13 @@ pub fn drop_ambiguous(
     (kept, ambiguous)
 }
 
-/// "National Assembly Bill No. 63 of 2026" -> "nationalassemblybillno63of2026".
-/// Spacing and punctuation vary between the sources; letters and digits do not.
+/// "National Assembly Bills No.63 of 2026" -> "na-63-2026". Spacing,
+/// punctuation and "Bill"/"Bills" vary between the sources; the House,
+/// number and year do not. Anything else is reduced to letters and digits.
 fn number_key(number: &str) -> String {
+    if let Some(key) = crate::bill_identity::BillKey::parse(number) {
+        return key.to_string();
+    }
     number
         .to_lowercase()
         .chars()
@@ -232,6 +236,14 @@ mod tests {
             Some(2024),
         );
 
+        assert_eq!(found, Some(Uuid::from_u128(1)));
+
+        // Hansard's plural "Bills" is the same number.
+        let found = matcher.find(
+            Some("NATIONAL ASSEMBLY BILLS NO. 8 OF 2024"),
+            "Air Passenger Service Charge (Amendment) Bill",
+            Some(2024),
+        );
         assert_eq!(found, Some(Uuid::from_u128(1)));
     }
 

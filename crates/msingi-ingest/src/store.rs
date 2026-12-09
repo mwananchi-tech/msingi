@@ -207,9 +207,10 @@ pub struct SpeakerRecord {
 #[derive(Debug, Clone)]
 pub struct BillRecord {
     pub name: String,
+    /// The printed number, in [`crate::bill_identity::BillKey::printed`]
+    /// form.
     pub bill_number: Option<String>,
     pub year: Option<i32>,
-    pub sponsor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
