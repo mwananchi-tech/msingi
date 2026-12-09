@@ -3846,8 +3846,6 @@ async fn merge_bills_in(
             UPDATE bills b SET
                 bill_number = COALESCE(b.bill_number, d.bill_number),
                 year = COALESCE(b.year, d.year),
-                sponsor = COALESCE(b.sponsor, d.sponsor),
-                sponsor_id = COALESCE(b.sponsor_id, d.sponsor_id),
                 tracker_url = COALESCE(b.tracker_url, d.tracker_url),
                 stage = COALESCE(b.stage, d.stage),
                 stage_kind = COALESCE(b.stage_kind, d.stage_kind),
@@ -3922,6 +3920,9 @@ async fn merge_bills_in(
         .persistent(false)
         .execute(&mut **tx)
         .await?;
+    // The survivor's sponsor comes from its movers, now including the
+    // duplicates' debates, never from a duplicate's own sponsor fields.
+    sitting_rows::refresh_bill_sponsors(tx, None).await?;
     Ok(())
 }
 
