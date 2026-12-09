@@ -145,6 +145,34 @@ A PDF with no start time on a held day is still left to `parliament-sources`.
 
 The fold guard also checks the day each copy's transcript records. mzalendo once filed 31 July 2024's afternoon under 1 August, and a fold on start times alone merged it into 1 August's sitting.
 
+### Bill identity (`fix-bills`)
+
+A bill's name is not its identity. "Health (Amendment) Bill" was a Senate bill of 2025 and a National Assembly bill of 2024, and the Division of Revenue Bill comes back every year. Bills used to be stored by name alone, so every bill of one title shared one page, one sponsor and one journey (#213: 87 pages held more than one bill, and 97 of 273 sponsor links named someone other than the sponsor shown).
+
+**Which bill a debate is about** (`bill_identity.rs`):
+
+- The printed number is read in any spelling ("National Assembly Bills No.56 of 2024", "Senate Bill No. 12 of 2025") as a key such as `na-56-2024`. `bills.bill_key` is generated from `bill_number` by the SQL function `bill_key_of`, which mirrors `BillKey::parse`; a database test checks they agree.
+- A numbered debate belongs to the bill with that number **and** a similar name, with the procedural wording ("Approval Of The Mediated Version Of The …") set aside. The number alone is not enough: Hansard has printed one number on two unrelated bills. Once the numbers agree, the names may differ in spelling ("Enquiry"/"Inquiry", "Privatisation"/"Privatization", "Meteorology"/"Meteorological") or use an acronym ("IEBC").
+- A heading that runs two bills together ("THE COUNTY WARDS … BILL (SENATE BILLS NO. 20 OF 2024) THE REFERENDUM BILL (SENATE BILLS NO. 3 OF 2026)") is the last bill it names, with that bill's number.
+- A numbered bill's House is the House its number names, whichever House debated it first.
+- A numbered debate can claim a namesake stored without a number, if that namesake was debated in the same Parliament.
+- A debate without a number belongs to the namesake debated nearest in time in the same Parliament, or to an undebated row of exactly that name.
+- A new bill whose name is taken is told apart by year, then by printed number: "Health (Amendment) Bill, 2024".
+
+**Sponsors.** Each debate records its mover (`bill_mentions.mover_id`, a speaker). A bill's sponsor is the mover of its earliest Second Reading, or failing that of its earliest debate, and `sponsor_id` is that speaker's member. The name shown and the member linked therefore cannot disagree. A bill whose debates name no mover has no sponsor. The sponsor is refreshed for every bill a sitting write touches, and for all bills after members are synced.
+
+**Repairing stored rows.** `msingi-pipeline fix-bills [--dry-run]` reads every sitting's stored transcript once, groups the debates into bills by the rules above, and in one transaction:
+
+- splits a page holding several bills: the largest keeps the page, and in a tie the bill whose number the page already carries;
+- gathers a bill spread over several pages onto the page holding most of its debates, and merges the emptied pages into it;
+- renumbers a page that carried another bill's number, clearing its tracker, document and Kenya Law links so the no-LLM targets match them again;
+- folds in undebated copies of a bill: rows the bill tracker or Kenya Law added with the bill's number and a similar name because they could not match the debated row. A bill that would otherwise need a new page takes such a copy as its page instead, keeping its links;
+- marks the journeys of changed pages stale;
+- sets each numbered bill's House from its number;
+- records the mover of every debate stored without one (ingest's choice stands where it made one) and takes every sponsor from the movers.
+
+Debates move with their summaries and speakers; where a moved debate lands on a bill and stage that already has a row for that sitting, the two fold into one and keep the first mover either had. Running it again on a repaired store plans nothing. Afterwards, run `bill-names`, `bill-stages`, `bill-documents` and `kenya-law-bills` to rematch the cleared links; the nightly enrich rewrites the stale journeys.
+
 ### Re-extracting stored sittings (`reextract`)
 
 `msingi-pipeline reextract [--start-date …] [--end-date …] [--dry-run]` rebuilds each stored sitting's speakers, bill mentions and topics from the transcript already in `sittings.raw_json`, without fetching anything. Run it after changing extraction (as for #157). Each sitting goes through the same reconciliation as an ingest: rows that come out the same are untouched, changed rows are replaced and their summaries marked stale, and rows no longer extracted are deactivated. The run is recorded in `ingestion_runs` with `operation = "reextract"`.
@@ -190,7 +218,7 @@ finish_ingestion_run (validated accounting, status succeeded|partial|failed)
 Everything derivable without an LLM is extracted deterministically in `extract/` from the parsed `HansardSitting`:
 
 - **Speakers** (`extract/speakers.rs`): tallies speech counts per unique `(name, url)` pair across all contributions. `is_noise_speaker` drops collective address terms ("Hon. Members"), role fragments ("Hon", "Sen"), presiding-role-plus-motion artifacts ("Hon. Speaker, I beg to move"), digits-first garbage, and implausibly long names.
-- **Bills** (`extract/bills.rs`): finds debate segments whose subsection title (or flat section type, for archive-style sections) names a bill — must end in `BILL`/` ACT`, pass exclusion patterns (e.g. NG-CDF, constituency matters), and survive stage-prefix stripping (`CONSIDERATION OF THE REPORT ON THE …` → bill name). For each mention: legislative stage from the title or the "be read a … Time" phrasing, bill number and year from the `(National Assembly|Senate) Bill No. N of YYYY` regex, sponsor as the first speaker to say "I beg to move", and per-speaker concatenated contributions.
+- **Bills** (`extract/bills.rs`): finds debate segments whose subsection title (or flat section type, for archive-style sections) names a bill — must end in `BILL`/` ACT`, pass exclusion patterns (e.g. NG-CDF, constituency matters), and survive stage-prefix stripping (`CONSIDERATION OF THE REPORT ON THE …` → bill name). For each mention: legislative stage from the title or from a motion that the Bill "be (now) read a … Time" (a clause or schedule read a Second Time in the Committee of the whole House is not a reading of the Bill), the printed bill number (the heading's, or the debate's when the heading prints none, in one canonical form; see [Bill identity](#bill-identity-fix-bills)), the **mover** (the first speaker to move a reading of the Bill, leaving out presiding officers and lines the parser misread as names; other motions, such as a new clause or that the House resume, do not count), and per-speaker concatenated contributions.
 - **Topics** (`extract/topics.rs`): subsections under section types like `QUESTIONS AND STATEMENTS`, `STATEMENTS`, `NOTICES OF MOTION(S)`, `COMMUNICATION FROM THE CHAIR`, `ADJOURNMENT`. Skips bill/act titles and bill-citation announcements (the bill extractor owns those), and subsections with no non-noise contributions. Produces per-speaker concatenated contributions per topic.
 
 ### Reconciliation model
@@ -199,13 +227,13 @@ Everything derivable without an LLM is extracted deterministically in `extract/`
 
 1. **Upsert the canonical sitting.** Updates preserve derived data: AI summaries are never overwritten (COALESCE), but if the summary-relevant input changed, `*_stale_at` is set (input hashes are tracked by migration 0016) so enrichment regenerates them.
 2. **Deactivate, then reactivate.** All sitting-scoped derived rows (`sitting_speakers`, `bill_mentions`, `bill_mention_speakers`, `topics`, `topic_speakers`) are flipped to `active = false` first, then the current extraction snapshot is upserted and marked active. Rows missing from the new snapshot stay inactive — **derived rows are never deleted**, and their summaries survive for audit and recovery. Application queries must filter on `active`.
-3. **Link speakers** to canonical members (speech counts) and bill sponsors to members.
+3. **Link speakers** to canonical members (speech counts), and give every bill debated in the sitting its sponsor from its movers (see [Bill identity](#bill-identity-fix-bills)).
 
 The result: a sitting's active projections always exactly match its latest successful extraction, and the transaction makes partial states invisible.
 
 ## Members
 
-- `ingest_members(parliament)`: fetches all members of both houses for a parliament from the **current** source only, upserts each as a canonical member plus a `member_sources` alias (external key = person slug, so legacy `/person/x` and current `/mps-performance/.../x` URLs resolve to one row), then runs two bulk operations: `link_speakers_to_members` (profile links first, then name similarity, both checked against the seat printed with the speaker's name; see [Speaker links](enrichment.md#speaker-links-no-llm)) and `link_bill_sponsors_to_members`.
+- `ingest_members(parliament)`: fetches all members of both houses for a parliament from the **current** source only, upserts each as a canonical member plus a `member_sources` alias (external key = person slug, so legacy `/person/x` and current `/mps-performance/.../x` URLs resolve to one row), then runs two bulk operations: `link_speakers_to_members` (profile links first, then name similarity, both checked against the seat printed with the speaker's name; see [Speaker links](enrichment.md#speaker-links-no-llm)) and `link_bill_sponsors_to_members`, which takes every bill's sponsor from its movers again so newly linked speakers reach the bills they moved.
 - `ingest_member_profiles(concurrency)` (`--import-profiles`): fetches each stored member's profile page (photo, biography, party, positions, committees, speech statistics) and updates via COALESCE — existing values are never overwritten, so the pass is safely re-runnable.
   `members.party_abbreviation` is generated from the party name by the `party_abbreviation()` SQL function (migration 0035): "ODM" for "Orange Democratic Movement", using the initials the Hansard prints after members' seats. A new party gets its initials by adding it to that function.
 

@@ -5,6 +5,7 @@ use regex::Regex;
 
 use msingi::HansardSitting;
 
+use crate::bill_identity::{BillKey, cannot_move_a_bill};
 use crate::extract::speakers::is_noise_speaker;
 use crate::store::BillRecord;
 
@@ -30,17 +31,23 @@ pub struct ExtractedBillMention {
     pub speech_count: u32,
     /// Members who spoke during this bill's debate segment.
     pub contributors: Vec<BillContributor>,
+    /// Who moved the motion in this debate, if anyone did.
+    pub mover: Option<BillContributorRef>,
 }
 
-// Matches formal bill numbers in contribution text.
-// e.g. "National Assembly Bill No.20 of 2026" or "Senate Bill No. 5 of 2025"
-static RE_BILL_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(National Assembly|Senate)\s+Bill\s+No\.?\s*(\d+)\s+of\s+(\d{4})")
-        .expect("invalid bill number regex")
+/// A speaker as the transcript names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillContributorRef {
+    pub name: String,
+    pub url: Option<String>,
+}
+
+/// A bill number anywhere in a heading, as where two headings run together.
+static RE_EARLIER_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\(?\s*(National\s+Assembly|Senate)\s+Bills?\s+No\.?\s*\d+\s+of\s+\d{4}\s*\)?")
+        .expect("invalid earlier number regex")
 });
 
-// Matches reading stage in contribution text.
-// e.g. "be read a Second Time"
 /// A bill number printed after the bill's name in a heading, bracketed or
 /// not, and sometimes left unclosed: "… BILL (NATIONAL ASSEMBLY BILLS NO.28
 /// OF 2025)", "… BILL SENATE BILLS NO.48 OF 2021".
@@ -55,9 +62,36 @@ static RE_TITLE_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 static RE_TITLE_YEAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(BILL),?\s*(\d{4})\s*$").expect("invalid title year regex"));
 
+/// A motion that something "be (now) read a First/Second/Third Time", with
+/// what is to be read: "that the Health (Amendment) Bill (National Assembly
+/// Bill No. 56 of 2024) be now read a Second Time".
 static RE_READING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)be read a (First|Second|Third) Time").expect("invalid reading regex")
+    Regex::new(
+        r"(?is)\bthat\b[\s,:]*(.{1,240}?)[\s,]+be\s+(?:now\s+)?read\s+a\s+(First|Second|Third)\s+Time",
+    )
+    .expect("invalid reading regex")
 });
+
+/// "that" as a word, where a motion's subject starts.
+static RE_THAT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bthat\b").expect("invalid that regex"));
+
+/// The reading a text moves for the Bill itself, as "Second Reading". A
+/// clause or schedule read a Second Time in the Committee of the whole
+/// House is not a reading of the Bill.
+fn bill_reading(text: &str) -> Option<String> {
+    RE_READING.captures_iter(text).find_map(|caps| {
+        // The match can start at an earlier motion's "that"; what is read
+        // is what follows the last one.
+        let subject = caps[1].to_lowercase();
+        let subject = RE_THAT
+            .find_iter(&subject)
+            .last()
+            .map_or(subject.as_str(), |that| &subject[that.end()..]);
+        (subject.contains("bill") && !subject.contains("clause") && !subject.contains("schedule"))
+            .then(|| format!("{} Reading", title_case(&caps[2])))
+    })
+}
 
 // Normalises "No.X" / "No.  X" → "No. X" inside bill names
 static RE_BILL_NO_SPACING: LazyLock<Regex> =
@@ -94,8 +128,8 @@ fn stage_from_title(title: &str) -> Option<String> {
 }
 
 fn stage_from_text(text: &str) -> Option<String> {
-    if let Some(caps) = RE_READING.captures(text) {
-        return Some(format!("{} Reading", title_case(&caps[1])));
+    if let Some(stage) = bill_reading(text) {
+        return Some(stage);
     }
     if text.to_uppercase().contains("COMMITTEE OF THE WHOLE HOUSE") {
         return Some("Committee Stage".into());
@@ -178,6 +212,10 @@ fn bill_from_title(title: &str) -> Option<(String, Option<String>, Option<i32>)>
         let end = captures.get(0).map_or(rest.len(), |m| m.start());
         rest.truncate(end);
         rest = rest.trim_end().trim_end_matches(',').to_string();
+        // Two headings run together: the bill is the last one named.
+        if let Some(earlier) = RE_EARLIER_NUMBER.find_iter(&rest).last() {
+            rest = rest[earlier.end()..].trim().to_string();
+        }
     }
     if let Some(captures) = RE_TITLE_YEAR.captures(&rest) {
         year = year.or_else(|| captures[2].parse().ok());
@@ -270,12 +308,6 @@ fn title_case(s: &str) -> String {
         .join(" ")
 }
 
-fn extract_bill_number(text: &str) -> Option<String> {
-    RE_BILL_NUMBER
-        .captures(text)
-        .map(|caps| caps[0].split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
 fn tally_contributors<'a>(
     contribs: impl Iterator<Item = &'a msingi::Contribution>,
 ) -> Vec<BillContributor> {
@@ -302,110 +334,67 @@ fn tally_contributors<'a>(
         .collect()
 }
 
+/// The member moving the motion in a debate: the first to say "I beg to
+/// move", leaving out presiding officers, who put motions without being the
+/// bill's mover.
+fn mover_of(contributions: &[msingi::Contribution]) -> Option<BillContributorRef> {
+    contributions.iter().find_map(|c| {
+        let moves =
+            c.content.to_lowercase().contains("beg to move") && bill_reading(&c.content).is_some();
+        (moves && !is_noise_speaker(&c.speaker_name) && !cannot_move_a_bill(&c.speaker_name)).then(
+            || BillContributorRef {
+                name: c.speaker_name.clone(),
+                url: c.speaker_url.clone(),
+            },
+        )
+    })
+}
+
+/// The bill a heading names and what its debate says about it, or None when
+/// the heading is not a bill's.
+fn mention_from(
+    title: &str,
+    contributions: &[msingi::Contribution],
+) -> Option<ExtractedBillMention> {
+    let (name, title_number, title_year) = bill_from_title(title)?;
+    let contrib_text: String = contributions
+        .iter()
+        .map(|c| c.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The heading's own number first; the debate's only when the heading
+    // prints none.
+    let key = title_number
+        .as_deref()
+        .and_then(BillKey::parse)
+        .or_else(|| BillKey::parse(&contrib_text));
+    let year = key.map(|key| key.year).or(title_year);
+    Some(ExtractedBillMention {
+        bill: BillRecord {
+            name,
+            bill_number: key.map(|key| key.printed()),
+            year,
+        },
+        stage: stage_from_title(title).or_else(|| stage_from_text(&contrib_text)),
+        section_title: title.to_string(),
+        speech_count: contributions.len() as u32,
+        contributors: tally_contributors(contributions.iter()),
+        mover: mover_of(contributions),
+    })
+}
+
 /// Walk a sitting's sections and subsections and return every bill mention found.
 pub fn extract_bills(sitting: &HansardSitting) -> Vec<ExtractedBillMention> {
     let mut mentions: Vec<ExtractedBillMention> = Vec::new();
-
     for section in &sitting.sections {
-        // Check subsection titles
         for subsection in &section.subsections {
-            let title = &subsection.title;
-
-            let Some((bill_name, title_number, title_year)) = bill_from_title(title) else {
-                continue;
-            };
-
-            let contrib_text: String = subsection
-                .contributions
-                .iter()
-                .map(|c| c.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            let bill_number = title_number.or_else(|| extract_bill_number(&contrib_text));
-            let year = bill_number
-                .as_ref()
-                .and_then(|n| {
-                    RE_BILL_NUMBER
-                        .captures(n)
-                        .and_then(|c| c[3].parse::<i32>().ok())
-                })
-                .or(title_year);
-
-            let sponsor = subsection.contributions.iter().find_map(|c| {
-                if c.content.to_lowercase().contains("i beg to move") {
-                    Some(c.speaker_name.clone())
-                } else {
-                    None
-                }
-            });
-
-            let stage = stage_from_title(title).or_else(|| stage_from_text(&contrib_text));
-            let contributors = tally_contributors(subsection.contributions.iter());
-
-            mentions.push(ExtractedBillMention {
-                bill: BillRecord {
-                    name: bill_name,
-                    bill_number,
-                    year,
-                    sponsor,
-                },
-                stage,
-                section_title: title.clone(),
-                speech_count: subsection.contributions.len() as u32,
-                contributors,
-            });
+            mentions.extend(mention_from(&subsection.title, &subsection.contributions));
         }
-
-        // Check the section_type itself (archive-style flat sections)
-        if section.subsections.is_empty()
-            && let Some((bill_name, title_number, title_year)) =
-                bill_from_title(&section.section_type)
-        {
-            let contrib_text: String = section
-                .contributions
-                .iter()
-                .map(|c| c.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            let bill_number = title_number.or_else(|| extract_bill_number(&contrib_text));
-            let year = bill_number
-                .as_ref()
-                .and_then(|n| {
-                    RE_BILL_NUMBER
-                        .captures(n)
-                        .and_then(|c| c[3].parse::<i32>().ok())
-                })
-                .or(title_year);
-
-            let sponsor = section.contributions.iter().find_map(|c| {
-                if c.content.contains("I beg to move") {
-                    Some(c.speaker_name.clone())
-                } else {
-                    None
-                }
-            });
-
-            let stage =
-                stage_from_title(&section.section_type).or_else(|| stage_from_text(&contrib_text));
-            let contributors = tally_contributors(section.contributions.iter());
-
-            mentions.push(ExtractedBillMention {
-                bill: BillRecord {
-                    name: bill_name,
-                    bill_number,
-                    year,
-                    sponsor,
-                },
-                stage,
-                section_title: section.section_type.clone(),
-                speech_count: section.contributions.len() as u32,
-                contributors,
-            });
+        // Archive-style flat sections carry the bill in the section type.
+        if section.subsections.is_empty() {
+            mentions.extend(mention_from(&section.section_type, &section.contributions));
         }
     }
-
     mentions
 }
 
@@ -440,8 +429,8 @@ mod tests {
             if let Some(y) = b.bill.year {
                 println!("  year:         {y}");
             }
-            if let Some(s) = &b.bill.sponsor {
-                println!("  sponsor:      {s}");
+            if let Some(mover) = &b.mover {
+                println!("  mover:        {}", mover.name);
             }
             println!(
                 "  stage:        {}",
@@ -587,12 +576,116 @@ mod tests {
         assert_eq!(stage_from_text("No stage here."), None);
     }
 
+    fn contribution(speaker: &str, content: &str) -> msingi::Contribution {
+        msingi::Contribution {
+            speaker_name: speaker.to_string(),
+            speaker_role: None,
+            speaker_url: None,
+            content: content.to_string(),
+            procedural_notes: Vec::new(),
+        }
+    }
+
     #[test]
-    fn bill_number_regex() {
-        let text = "the Income Tax (Amendment) Bill (National Assembly Bill No.20 of 2026) be read";
+    fn a_heading_naming_two_bills_is_the_last_bill_with_its_own_number() {
+        let mention = mention_from(
+            "THE COUNTY WARDS (EQUITABLE DEVELOPMENT) BILL (SENATE BILLS NO. 20 OF 2024) THE REFERENDUM BILL (SENATE BILLS NO. 3 OF 2026)",
+            &[contribution("Sen. Cherarkey", "I support.")],
+        )
+        .expect("a bill");
+        assert_eq!(mention.bill.name, "Referendum Bill");
         assert_eq!(
-            extract_bill_number(text),
-            Some("National Assembly Bill No.20 of 2026".into())
+            mention.bill.bill_number.as_deref(),
+            Some("Senate Bill No. 3 of 2026")
+        );
+    }
+
+    #[test]
+    fn a_number_in_the_debate_is_printed_the_same_way_as_one_in_the_heading() {
+        let mention = mention_from(
+            "THE INCOME TAX (AMENDMENT) BILL",
+            &[contribution(
+                "Hon. Kuria Kimani (Molo, UDA)",
+                "I beg to move that the Income Tax (Amendment) Bill (National Assembly Bills No.20 of 2026) be read a Second Time.",
+            )],
+        )
+        .expect("a bill");
+        assert_eq!(
+            mention.bill.bill_number.as_deref(),
+            Some("National Assembly Bill No. 20 of 2026")
+        );
+        assert_eq!(mention.bill.year, Some(2026));
+        let headed = mention_from(
+            "THE HEALTH (AMENDMENT) BILL (SENATE BILLS NO.12 OF 2025)",
+            &[contribution(
+                "Sen. Mandago",
+                "This is like National Assembly Bill No. 56 of 2024.",
+            )],
+        )
+        .expect("a bill");
+        // The heading's number wins over one the debate quotes.
+        assert_eq!(
+            headed.bill.bill_number.as_deref(),
+            Some("Senate Bill No. 12 of 2025")
+        );
+    }
+
+    #[test]
+    fn the_mover_is_the_first_member_to_move_not_the_chair() {
+        let mention = mention_from(
+            "THE HEALTH (AMENDMENT) BILL (National Assembly Bill No. 56 of 2024)",
+            &[
+                contribution("The Temporary Speaker (Hon. Farah Maalim)", "Hon. Members, I beg to move that the House do resume."),
+                contribution("Hon. Njeri Maina (Kirinyaga County, UDA)", "Hon. Temporary Speaker, I beg to move that the Health (Amendment) Bill be now read a Second Time."),
+                contribution("Hon. Didmus Barasa (Kimilili, UDA)", "I beg to move an amendment."),
+            ],
+        )
+        .expect("a bill");
+        assert_eq!(
+            mention.mover.map(|mover| mover.name),
+            Some("Hon. Njeri Maina (Kirinyaga County, UDA)".to_string())
+        );
+        let unmoved = mention_from(
+            "THE HEALTH (AMENDMENT) BILL",
+            &[contribution("Hon. Speaker", "Next Order.")],
+        )
+        .expect("a bill");
+        assert_eq!(unmoved.mover, None);
+    }
+
+    #[test]
+    fn a_clause_read_a_second_time_is_not_the_bill_moved() {
+        // Committee of the whole House on NA Bill No. 56 of 2024, 11 November
+        // 2026: the committee's chair moves a new clause, then the Member in
+        // charge moves the Third Reading.
+        let mention = mention_from(
+            "THE HEALTH (AMENDMENT) BILL (National Assembly Bill No. 56 of 2024)",
+            &[
+                contribution("Hon. (Dr) James Nyikal (Seme, ODM)", "I beg to move that the New Clause 4A be read a Second Time."),
+                contribution("Hon. Njeri Maina (Kirinyaga County, UDA)", "I beg to move: THAT the proposed new Clause 4A be amended by deleting Subsection (3)."),
+                contribution("Hon. Njeri Maina (Kirinyaga County, UDA)", "Hon. Temporary Speaker, I beg to move that the Health Amendment Bill (National Assembly Bill No. 56 of 2024) be now read a Third Time."),
+            ],
+        )
+        .expect("a bill");
+        assert_eq!(
+            mention.mover.map(|mover| mover.name),
+            Some("Hon. Njeri Maina (Kirinyaga County, UDA)".to_string())
+        );
+        assert_eq!(mention.stage.as_deref(), Some("Third Reading"));
+        assert_eq!(
+            stage_from_text("I beg to move that the Bill be now read a Second Time."),
+            Some("Second Reading".into())
+        );
+        assert_eq!(
+            stage_from_text("I beg to move that the New Clause 4A be read a Second Time."),
+            None
+        );
+        // Sen. Omogeni, 17 March 2026.
+        assert_eq!(
+            stage_from_text(
+                "I beg to move that, the Health Amendment Bill, Senate Bill No.12 of 2025, be read a Second Time."
+            ),
+            Some("Second Reading".into())
         );
     }
 }
