@@ -438,12 +438,21 @@ impl PostgresStore {
     /// The members of both Houses in one parliament, for matching committee
     /// members.
     pub async fn house_members(&self, parliament: &str) -> Result<Vec<HouseMember>> {
-        let rows: Vec<(Uuid, String, String)> =
-            sqlx::query_as("SELECT id, house, name FROM members WHERE parliament = $1")
-                .persistent(false)
-                .bind(parliament)
-                .fetch_all(&self.pool)
-                .await?;
+        // Each member under their own name, and under the names Hansard's
+        // speakers linked to them use, without the "(Constituency, Party)".
+        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+            r#"
+            SELECT id, house, name FROM members WHERE parliament = $1
+            UNION
+            SELECT m.id, m.house, btrim(regexp_replace(s.name, '\(.*$', ''))
+            FROM speakers s JOIN members m ON m.id = s.member_id
+            WHERE m.parliament = $1
+            "#,
+        )
+        .persistent(false)
+        .bind(parliament)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .into_iter()
             .filter_map(|(id, house, name)| {
