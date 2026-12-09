@@ -157,6 +157,7 @@ A bill's name is not its identity. "Health (Amendment) Bill" was a Senate bill o
 - A numbered bill's House is the House its number names, whichever House debated it first.
 - A numbered debate can claim a namesake stored without a number, if that namesake was debated in the same Parliament.
 - A debate without a number belongs to the namesake debated nearest in time in the same Parliament, or to an undebated row of exactly that name.
+- A motion that names the bill only by its number ("Reduction Of Publication Period Of A Specified Bill (National Assembly Bill No. 10 of 2024)") belongs to the bill with that number debated nearest in time.
 - A new bill whose name is taken is told apart by year, then by printed number: "Health (Amendment) Bill, 2024".
 
 **Sponsors.** Each debate records its mover (`bill_mentions.mover_id`, a speaker). A bill's sponsor is the mover of its earliest Second Reading, or failing that of its earliest debate, and `sponsor_id` is that speaker's member. The name shown and the member linked therefore cannot disagree. A bill whose debates name no mover has no sponsor. The sponsor is refreshed for every bill a sitting write touches, and for all bills after members are synced.

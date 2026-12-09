@@ -237,6 +237,45 @@ fn distance(date: NaiveDate, dates: &[NaiveDate]) -> Option<i64> {
         .min()
 }
 
+/// A printed bill number standing in for a name.
+static RE_PRINTED_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(national\s+assembly|senate)\s+bills?\s*(?:no\.?|number)?\s*\d{1,4}\s*(?:of|/)\s*\d{4}\b")
+        .expect("invalid printed number regex")
+});
+
+/// Whether a name says which bill only by its number: a motion on "A
+/// Specified Bill" ("Reduction Of Publication Period Of A Specified Bill
+/// (National Assembly Bill No. 10 of 2024)"), or a row named after its
+/// printed number.
+pub fn names_no_bill(name: &str) -> bool {
+    const PROCEDURE: &[&str] = &["reduction", "publication", "period"];
+    let name = RE_PRINTED_NUMBER.replace_all(name, " ");
+    content_words(strip_procedural_prefixes(&name))
+        .iter()
+        .all(|word| PROCEDURE.contains(&word.as_str()))
+}
+
+/// The held bill with `key` debated nearest `date`, leaving out rows that
+/// are themselves named only by a number while a named one exists.
+fn nearest_with_number(key: BillKey, date: NaiveDate, held: &[HeldBill]) -> Option<Uuid> {
+    let numbered: Vec<&HeldBill> = held.iter().filter(|bill| bill.key == Some(key)).collect();
+    let named: Vec<&HeldBill> = numbered
+        .iter()
+        .copied()
+        .filter(|bill| !names_no_bill(&bill.name))
+        .collect();
+    let pool = if named.is_empty() { numbered } else { named };
+    pool.into_iter()
+        .min_by_key(|bill| {
+            (
+                distance(date, &bill.dates).unwrap_or(i64::MAX),
+                std::cmp::Reverse(bill.dates.len()),
+                bill.id,
+            )
+        })
+        .map(|bill| bill.id)
+}
+
 /// Whether two dates fall in one Parliament. Bills lapse when a Parliament
 /// ends, so a same-named bill from an earlier one is a different bill.
 fn same_parliament(a: NaiveDate, b: NaiveDate) -> bool {
@@ -291,6 +330,13 @@ pub fn resolve_bill(
             .map(|bill| bill.id)
     };
 
+    if let Some(key) = key
+        && names_no_bill(name)
+        && let Some(id) = nearest_with_number(key, date, held)
+    {
+        // A motion that names the bill only by its number.
+        return Resolved::Held(id);
+    }
     if let Some(key) = key {
         // The bill with this number and a similar name.
         let numbered: Vec<&HeldBill> = held
@@ -541,9 +587,14 @@ pub fn plan_bill_repair(bills: &[RepairBill], mentions: &[RepairMention]) -> Bil
     let mut order: Vec<usize> = (0..mentions.len()).collect();
     order.sort_by_key(|&i| (mentions[i].key, mentions[i].date, mentions[i].id));
     let mut identities: Vec<Identity> = Vec::new();
+    let mut number_only: Vec<usize> = Vec::new();
     for i in order {
         let mention = &mentions[i];
         let Some(key) = mention.key else { continue };
+        if names_no_bill(&mention.name) {
+            number_only.push(i);
+            continue;
+        }
         // The row's own name speaks for the bill as well as the heading.
         let row_name = rows
             .get(&mention.bill_id)
@@ -555,6 +606,36 @@ pub fn plan_bill_repair(bills: &[RepairBill], mentions: &[RepairMention]) -> Bil
                     || similar_names(&identity.name, row_name))
         }) {
             Some(identity) => identity.mentions.push(i),
+            None => identities.push(Identity {
+                key,
+                name: mention.name.clone(),
+                mentions: vec![i],
+            }),
+        }
+    }
+
+    // A motion naming the bill only by its number joins the bill of that
+    // number debated nearest in time, or stands alone when there is none.
+    for i in number_only {
+        let mention = &mentions[i];
+        let Some(key) = mention.key else { continue };
+        let nearest = identities
+            .iter()
+            .enumerate()
+            .filter(|(_, identity)| identity.key == key && !names_no_bill(&identity.name))
+            .filter_map(|(at, identity)| {
+                let dates: Vec<NaiveDate> = identity
+                    .mentions
+                    .iter()
+                    .map(|&m| mentions[m].date)
+                    .collect();
+                distance(mention.date, &dates)
+                    .map(|days| (days, std::cmp::Reverse(identity.mentions.len()), at))
+            })
+            .min()
+            .map(|(_, _, at)| at);
+        match nearest {
+            Some(at) => identities[at].mentions.push(i),
             None => identities.push(Identity {
                 key,
                 name: mention.name.clone(),
@@ -1444,6 +1525,81 @@ mod tests {
         unnumbered.key = None;
         let plan = plan_bill_repair(&bills, &[unnumbered]);
         assert_eq!(plan.copies, vec![(Uuid::from_u128(2), Uuid::from_u128(1))]);
+    }
+
+    #[test]
+    fn a_motion_naming_a_bill_only_by_number_joins_the_bill_debated_that_day() {
+        assert!(names_no_bill(
+            "Reduction Of Publication Period Of A Specified Bill"
+        ));
+        assert!(names_no_bill(
+            "Reduction Of The Publication Period Of A Bill"
+        ));
+        assert!(names_no_bill("National Assembly Bill No. 10 of 2024"));
+        assert!(!names_no_bill(
+            "Reduction Of Publication Period Of The Supplementary Appropriation Bill"
+        ));
+        assert!(!names_no_bill("Technopolis Bill"));
+
+        // NA Bill No. 10 of 2024 was printed on three bills; the motion of
+        // 5 March 2024 was about the one debated that day.
+        let n10 = "(National Assembly Bill No. 10 of 2024)";
+        let bills = [
+            row(
+                1,
+                "Independent Electoral And Boundaries Commission (Amendment) Bill",
+                Some(n10),
+            ),
+            row(2, "Technopolis Bill, 2024", Some(n10)),
+            row(3, "National Assembly Bill No. 10 of 2024", Some(n10)),
+        ];
+        let mut motion = mention(10, 3, "2024-03-05", "National Assembly", n10);
+        motion.name = "Reduction Of Publication Period Of A Specified Bill".into();
+        let mentions = [
+            motion,
+            mention(11, 1, "2024-03-05", "National Assembly", n10),
+            mention(12, 1, "2024-07-03", "National Assembly", n10),
+            {
+                let mut technopolis = mention(13, 2, "2024-11-19", "National Assembly", n10);
+                technopolis.name = "Technopolis Bill".into();
+                technopolis
+            },
+        ];
+        let plan = plan_bill_repair(&bills, &mentions);
+        assert_eq!(
+            plan.moves,
+            vec![(Uuid::from_u128(10), Target::Held(Uuid::from_u128(1)))]
+        );
+        assert_eq!(plan.merges, vec![(Uuid::from_u128(3), Uuid::from_u128(1))]);
+        assert!(plan.new_bills.is_empty());
+
+        // Ingest resolves the same motion the same way.
+        let date = NaiveDate::from_ymd_opt(2024, 3, 5).unwrap();
+        let held = [
+            HeldBill {
+                id: Uuid::from_u128(1),
+                name: "Independent Electoral And Boundaries Commission (Amendment) Bill".into(),
+                key: key(n10),
+                dates: vec![date],
+            },
+            HeldBill {
+                id: Uuid::from_u128(2),
+                name: "Technopolis Bill, 2024".into(),
+                key: key(n10),
+                dates: vec![NaiveDate::from_ymd_opt(2024, 11, 19).unwrap()],
+            },
+        ];
+        assert_eq!(
+            resolve_bill(
+                "Reduction Of Publication Period Of A Specified Bill",
+                key(n10),
+                Some(2024),
+                date,
+                &held,
+                &|_| false
+            ),
+            Resolved::Held(Uuid::from_u128(1))
+        );
     }
 
     #[test]
