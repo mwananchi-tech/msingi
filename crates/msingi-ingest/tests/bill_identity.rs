@@ -444,6 +444,69 @@ async fn fix_bills_swaps_back_debates_two_bills_had_swapped() {
 
 #[tokio::test]
 #[ignore = "requires the explicitly configured local integration database"]
+async fn a_folded_copy_never_brings_its_own_sponsor() {
+    let (pool, _lock, store) = connect().await;
+    store.fix_bills(false).await.unwrap();
+
+    let marker = format!("Billident{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let [senate, _, _] = two_bills_of_one_title(&marker);
+    reconcile(&store, &senate).await;
+    // A copy the bill tracker added, carrying a sponsor and a member link
+    // from somewhere else.
+    let member: Option<Uuid> = sqlx::query_scalar("SELECT id FROM members LIMIT 1")
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    let survivor = bills(&pool, &marker).await[0].0;
+    // Before its sponsor was taken from its movers.
+    sqlx::query("UPDATE bills SET sponsor = NULL, sponsor_id = NULL WHERE id = $1")
+        .bind(survivor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let copy = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO bills (id, name, bill_number, year, house, sponsor, sponsor_id, tracker_url, updated_at)
+        VALUES ($3, $1, 'Senate Bill No. 12 of 2099', 2099, 'Senate', 'Hon. Someone Else', $2,
+                'https://example.org/tracker', now())
+        "#,
+    )
+    .bind(format!("{marker} (Amendment) (No. 2) Bill, 2099"))
+    .bind(member)
+    .bind(copy)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The bill tracker's naming run folds the copy into the bill.
+    let plan = msingi_ingest::bill_name::BillNamePlan {
+        merges: vec![msingi_ingest::bill_name::BillMerge {
+            duplicate: copy,
+            survivor,
+        }],
+        ..Default::default()
+    };
+    store.apply_bill_names(&plan, &[]).await.unwrap();
+    let held = bills(&pool, &marker).await;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        held[0].3.as_deref(),
+        Some(format!("Sen. Alpha {marker}").as_str())
+    );
+    assert_eq!(held[0].4, None);
+    let tracker: Option<String> = sqlx::query_scalar("SELECT tracker_url FROM bills WHERE id = $1")
+        .bind(held[0].0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(tracker.as_deref(), Some("https://example.org/tracker"));
+
+    cleanup(&pool, &marker).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the explicitly configured local integration database"]
 async fn the_database_reads_bill_numbers_as_the_code_does() {
     let (pool, _lock, _store) = connect().await;
     for text in [
