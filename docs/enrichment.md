@@ -95,7 +95,7 @@ This makes every target **idempotent**: re-running skips fresh summaries and reg
 | `bill-documents` | **No LLM.** Reads the parliament.go.ke file each bill's tracker page links, and whether it is the bill's own text or the Bills Tracker PDF | — | `bills.document_url`, `bills.document_kind`, `bills.document_checked_at` |
 | `kenya-law-bills` | **No LLM.** Reads every bill on Kenya Law's listing (both Houses, 2013 onward), links our bills to them, and adds the bills no Hansard we hold has debated. See [Kenya Law bills](#the-kenya-law-bills-target-no-llm) | — | `bills.kenya_law_url`, `bills.kenya_law_work`, `bills.kenya_law_date`, `bills.house`; fills a missing `year` and `bill_number`; new bills with `name_source = 'kenya-law'` |
 | `bill-names` | **No LLM.** Corrects bill names that Hansard derived from section headings ("Message Passage Of The Finance Bill"), taking the tracker's official title where it agrees, and folds the duplicate bills those wrong names created into one row | — | `bills.name`, `bills.name_source`, `bills.name_checked_at`; merged bills' debates move to the survivor |
-| `committees` | **No LLM.** Reads both Houses' committee menus on parliament.go.ke and every committee's page, for the sitting Parliament only, and stores each committee with its chair, vice chair, members (linked to our members by name) and reports. See [Committees](#the-committees-target-no-llm) | — | `committees`, `committee_members`, `committee_reports` |
+| `committees` | **No LLM.** Reads both Houses' committee menus on parliament.go.ke and every committee's page, for the sitting Parliament only, and stores each committee with its chair, vice chair, members (linked to our members by name) and reports. See [Committees](#the-committees-target-no-llm) | — | `committees`, `committee_members`, `committee_reports` (and each report's `bill_id`) |
 | `speaker-links` | **No LLM.** Checks every speaker's member link against the seat printed with their name ("Hon. Alice Ng'ang'a (Thika Town, UDA)"), drops the links that contradict it, and links speakers again. Member ingest runs the same pass for the parliament it imports; this runs it for every parliament we hold members for, without a scrape. See [Speaker links](#speaker-links-no-llm) | — | `speakers.member_id`; marks the speaker summaries of relinked speakers stale |
 | `news-feeds` | **No LLM.** Reads Kenyan outlets' RSS feeds and stores each new story's headline, link, outlet, date, image and a short snippet | — | `news_articles` |
 | `news` | Which collected stories are about each recently debated bill and each recent statement or question | Matching stories (headline, outlet, date, snippet) plus the bill's or topic's summary | `bill_news`, `topic_news` |
@@ -280,11 +280,30 @@ the committee's reports, each a file under `/sites/default/files/YYYY-MM/`.
 - **Refresh.** Each committee is written in one transaction. Members and
   reports the page no longer lists are marked inactive, never deleted. A
   committee gone from a menu that was read in full is marked inactive.
+- **Reports and bills (#221).** After every refresh, each report is linked to
+  the bill its title names (`committee_reports.bill_id`,
+  `committee_report_bill.rs`). The bill is the one whose name ends where the
+  title says "Bill", with spelling tolerated ("Primates"/"Primate"); the
+  longest such name wins ("Supplementary Appropriation" over "Appropriation").
+  Namesakes are told apart by the number the title prints ("N.A. Bill No. 52
+  of 2017", "Sen. Bill No. 1 of 2025", "Bill, No.3 of 2021"), then the year
+  after "Bill", then the debate nearest the upload month. A namesake with
+  another number or year is another bill. When no name fits, the one bill
+  carrying the printed number is taken if at least half its name is in the
+  title, as with "Community Health Workers Bill (NA Bill No.53 of 2022)", now
+  titled Community Health Promoters Bill. A bill merge carries the link to the
+  surviving bill. `msingi-pipeline link-committee-reports [--dry-run]` relinks
+  without reading Parliament's site.
 
 On prod's members: 68 committees (45 National Assembly, 23 Senate), 954
 member listings with 945 linked, and 1,429 reports. The 9 unlinked are members
 we don't hold (Julius Melly, Shakila Abdalla Mohamed) and Dido Ali Rasso, whom
 we hold twice. A second run changes nothing.
+
+Of the 1,435 reports on prod, 393 link to a bill we hold. The other bill
+reports are on bills we don't hold (mostly from before 2022) or print a number
+our bill of that name doesn't carry, as with the Universities (Amendment) Bill
+of 2023 against ours of 2022.
 
 ## The bill-names target (no LLM)
 

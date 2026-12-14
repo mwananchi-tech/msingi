@@ -239,6 +239,8 @@ pub struct CommitteesReport {
     pub members_linked: u64,
     pub reports: u64,
     pub deactivated_committees: u64,
+    /// Reports linked to the bill their title names, after the refresh.
+    pub reports_about_bills: u64,
     /// "Committee: printed name" for members no member of the House matched.
     pub unlinked: Vec<String>,
     /// Menus and pages that could not be read.
@@ -364,6 +366,10 @@ async fn sync<S: CommitteeSource + ?Sized>(
                 .deactivate_committees(house, parliament, &keep)
                 .await?;
         }
+    }
+    // New reports, and bills added since the last refresh, get their links.
+    if !dry_run {
+        report.reports_about_bills = store.link_committee_reports(false).await?.linked;
     }
     Ok(report)
 }

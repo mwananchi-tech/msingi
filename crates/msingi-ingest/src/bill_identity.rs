@@ -113,7 +113,7 @@ static RE_ORDINAL: LazyLock<Regex> =
 /// One word spelt two ways: equal, a stem of six letters or more with
 /// short endings ("Meteorology"/"Meteorological"), or, in words of five
 /// letters or more, one letter apart ("Privatisation"/"Privatization").
-fn same_word(a: &str, b: &str) -> bool {
+pub(crate) fn same_word(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -551,7 +551,7 @@ fn display_name(
 }
 
 /// A name without the qualifier the store adds.
-fn unqualified(name: &str) -> &str {
+pub(crate) fn unqualified(name: &str) -> &str {
     match RE_QUALIFIER.find(name) {
         Some(found) if found.start() > 0 => name[..found.start()].trim_end(),
         _ => name,
