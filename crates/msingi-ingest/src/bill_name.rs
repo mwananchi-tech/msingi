@@ -418,15 +418,21 @@ pub(crate) fn content_words(name: &str) -> Vec<String> {
     let cleaned = join_split_hyphens(&cleaned).replace('-', "");
     cleaned
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty() && !FILLERS.contains(word))
-        .map(|word| {
-            if word.len() > 3 && word.ends_with('s') {
-                word[..word.len() - 1].to_string()
-            } else {
-                word.to_string()
-            }
-        })
+        .filter_map(content_word)
         .collect()
+}
+
+/// One lowercase word as [`content_words`] keeps it: `None` for a filler
+/// ("the", "of", "bill", …), and a plural without its "s".
+pub(crate) fn content_word(word: &str) -> Option<String> {
+    if word.is_empty() || FILLERS.contains(&word) {
+        return None;
+    }
+    Some(if word.len() > 3 && word.ends_with('s') {
+        word[..word.len() - 1].to_string()
+    } else {
+        word.to_string()
+    })
 }
 
 /// Whether two names say the same thing, allowing for plural endings and odd

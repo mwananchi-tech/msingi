@@ -1,6 +1,7 @@
 pub mod bill_identity;
 pub mod bill_match;
 pub mod bill_name;
+pub mod committee_report_bill;
 pub mod committees;
 pub mod embed;
 pub mod enricher;

@@ -83,6 +83,9 @@ const PARTY_ABBREVIATION_MIGRATION: &str =
 const SUMMARY_SEARCH_MIGRATION: &str = include_str!("../migrations/0036_summary_search.sql");
 #[cfg(test)]
 const BILL_IDENTITY_MIGRATION: &str = include_str!("../migrations/0037_bill_identity.sql");
+#[cfg(test)]
+const COMMITTEE_REPORT_BILLS_MIGRATION: &str =
+    include_str!("../migrations/0038_committee_report_bills.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -317,6 +320,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0036_summary_search.sql"),
     "\n",
     include_str!("../migrations/0037_bill_identity.sql"),
+    "\n",
+    include_str!("../migrations/0038_committee_report_bills.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -567,6 +572,96 @@ impl PostgresStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Link every active committee report to the bill its title names
+    /// (see [`crate::committee_report_bill`]), and unlink any whose title
+    /// no longer names one we hold. With `dry_run`, only count.
+    pub async fn link_committee_reports(&self, dry_run: bool) -> Result<ReportLinks> {
+        use crate::committee_report_bill::{ReportableBill, StoredReport, bill_for_report};
+
+        type ReportRow = (
+            Uuid,
+            String,
+            Option<String>,
+            Option<NaiveDate>,
+            Option<Uuid>,
+        );
+        let reports: Vec<ReportRow> = sqlx::query_as(
+            r#"
+            SELECT id, title, file_name, uploaded_month, bill_id
+            FROM committee_reports
+            WHERE active
+            "#,
+        )
+        .persistent(false)
+        .fetch_all(&self.pool)
+        .await?;
+        type BillRow = (Uuid, String, Option<String>, Option<i32>, Vec<NaiveDate>);
+        let bills: Vec<BillRow> = sqlx::query_as(
+            r#"
+            SELECT b.id, b.name, b.bill_number, b.year,
+                   COALESCE(array_agg(bm.date) FILTER (WHERE bm.date IS NOT NULL), '{}')
+            FROM bills b
+            LEFT JOIN bill_mentions bm ON bm.bill_id = b.id AND bm.active
+            GROUP BY b.id
+            "#,
+        )
+        .persistent(false)
+        .fetch_all(&self.pool)
+        .await?;
+        let bills: Vec<ReportableBill> = bills
+            .into_iter()
+            .map(|(id, name, number, year, dates)| ReportableBill {
+                id,
+                name,
+                key: number.as_deref().and_then(BillKey::parse),
+                year,
+                dates,
+            })
+            .collect();
+
+        let mut links = ReportLinks {
+            reports: reports.len() as u64,
+            dry_run,
+            ..Default::default()
+        };
+        let mut changed_ids: Vec<Uuid> = Vec::new();
+        let mut changed_bills: Vec<Option<Uuid>> = Vec::new();
+        for (id, title, file_name, uploaded, bill_id) in reports {
+            let report = StoredReport {
+                id,
+                title,
+                file_name,
+                uploaded,
+                bill_id,
+            };
+            let found = bill_for_report(&report, &bills);
+            if found.is_some() {
+                links.linked += 1;
+            }
+            if found != report.bill_id {
+                changed_ids.push(report.id);
+                changed_bills.push(found);
+            }
+        }
+        links.changed = changed_ids.len() as u64;
+        if dry_run || changed_ids.is_empty() {
+            return Ok(links);
+        }
+        sqlx::query(
+            r#"
+            UPDATE committee_reports r SET bill_id = t.bill_id
+            FROM UNNEST($1::UUID[], $2::UUID[]) AS t(id, bill_id)
+            WHERE r.id = t.id
+            "#,
+        )
+        .persistent(false)
+        .bind(&changed_ids)
+        .bind(&changed_bills)
+        .execute(&self.pool)
+        .await?;
+        Ok(links)
     }
 
     /// Mark a House's committees in a parliament inactive when a complete
@@ -3765,6 +3860,35 @@ impl std::fmt::Display for FixBillsReport {
     }
 }
 
+/// What linking committee reports to bills found.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReportLinks {
+    /// Active reports read.
+    pub reports: u64,
+    /// Reports about a bill we hold.
+    pub linked: u64,
+    /// Reports whose bill changed (linked, relinked or unlinked).
+    pub changed: u64,
+    pub dry_run: bool,
+}
+
+impl std::fmt::Display for ReportLinks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} of {} committee report(s) are about a bill we hold; {} {}",
+            self.linked,
+            self.reports,
+            self.changed,
+            if self.dry_run {
+                "would change"
+            } else {
+                "changed"
+            }
+        )
+    }
+}
+
 /// What `fix-bills` changed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BillRepairCounts {
@@ -3902,6 +4026,17 @@ async fn merge_bills_in(
             FROM bill_news n
             JOIN bill_merge_map m ON m.duplicate = n.bill_id
             ON CONFLICT (bill_id, article_id) DO NOTHING
+            "#,
+    )
+    .persistent(false)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+            UPDATE committee_reports r SET bill_id = m.survivor
+            FROM bill_merge_map m
+            WHERE r.bill_id = m.duplicate
             "#,
     )
     .persistent(false)
@@ -4130,12 +4265,13 @@ async fn move_mentions_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Res
 mod tests {
     use super::{
         BILL_DOCUMENT_MIGRATION, BILL_IDENTITY_MIGRATION, BILL_NAME_MIGRATION,
-        BILL_STAGE_MIGRATION, COMMITTEES_MIGRATION, DERIVED_RECONCILIATION_MIGRATION,
-        FIND_CANONICAL_MEMBER_SQL, FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL,
-        FIND_MEMBER_SOURCE_BY_URL_SQL, INGESTION_RUN_ACCOUNTING_MIGRATION,
-        INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL, KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION,
-        MEMBER_STANDING_MIGRATION, MIGRATIONS, NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION,
-        PARTY_ABBREVIATION_MIGRATION, SITTING_CAPTIONS_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
+        BILL_STAGE_MIGRATION, COMMITTEE_REPORT_BILLS_MIGRATION, COMMITTEES_MIGRATION,
+        DERIVED_RECONCILIATION_MIGRATION, FIND_CANONICAL_MEMBER_SQL,
+        FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
+        INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
+        KENYA_LAW_MIGRATION, MEMBER_COUNTY_MIGRATION, MEMBER_STANDING_MIGRATION, MIGRATIONS,
+        NEWS_MIGRATION, PARLIAMENT_SOURCE_MIGRATION, PARTY_ABBREVIATION_MIGRATION,
+        SITTING_CAPTIONS_MIGRATION, SITTING_PARLIAMENT_MIGRATION,
         SITTING_SECTION_TIMESTAMPS_MIGRATION, SITTING_TRANSCRIPT_SEGMENTS_MIGRATION,
         SITTING_YOUTUBE_TRANSCRIPT_MIGRATION, SOURCE_IDENTITY_MIGRATION, SPEAKER_CONTEXT_MIGRATION,
         SPEAKER_NAME_CHECK_MIGRATION, SPEAKER_SEATS_MIGRATION, SUMMARY_SEARCH_MIGRATION,
@@ -4205,7 +4341,20 @@ mod tests {
         assert!(party_position < summary_search_position);
         let bill_identity_position = MIGRATIONS.find(BILL_IDENTITY_MIGRATION).unwrap();
         assert!(summary_search_position < bill_identity_position);
-        assert!(MIGRATIONS.ends_with(BILL_IDENTITY_MIGRATION));
+        let report_bills_position = MIGRATIONS.find(COMMITTEE_REPORT_BILLS_MIGRATION).unwrap();
+        assert!(bill_identity_position < report_bills_position);
+        assert!(MIGRATIONS.ends_with(COMMITTEE_REPORT_BILLS_MIGRATION));
+    }
+
+    #[test]
+    fn committee_report_bills_migration_is_additive() {
+        let sql = COMMITTEE_REPORT_BILLS_MIGRATION;
+        assert!(sql.contains(
+            "ADD COLUMN IF NOT EXISTS bill_id UUID REFERENCES bills(id) ON DELETE SET NULL"
+        ));
+        assert!(sql.contains("CREATE INDEX IF NOT EXISTS committee_reports_bill_idx"));
+        assert!(!sql.contains("DROP "));
+        assert!(!sql.contains("DELETE FROM"));
     }
 
     #[test]

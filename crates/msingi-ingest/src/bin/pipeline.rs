@@ -74,6 +74,29 @@ enum Command {
     /// several pages, and take each sponsor from the bill's movers (#213).
     /// Reads the stored transcripts; needs no LLM.
     FixBills(FixBillsCmd),
+    /// Link each committee report to the bill its title names (#221).
+    /// The committees refresh does this too; run it after bills change.
+    /// Needs no LLM.
+    LinkCommitteeReports(LinkCommitteeReportsCmd),
+}
+
+#[derive(Args)]
+struct LinkCommitteeReportsCmd {
+    /// Count what would change without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl LinkCommitteeReportsCmd {
+    async fn run(&self, store: &PostgresStore) {
+        match store.link_committee_reports(self.dry_run).await {
+            Ok(links) => log::info!("link-committee-reports: {links}"),
+            Err(error) => {
+                log::error!("link-committee-reports failed: {error}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1554,11 +1577,12 @@ impl EnrichCmd {
         match sync_committees(&scraper, store, dry_run).await {
             Ok(report) => {
                 log::info!(
-                    "committees: {} committees, {} members ({} linked), {} reports, {} deactivated, {} failed",
+                    "committees: {} committees, {} members ({} linked), {} reports ({} about a bill), {} deactivated, {} failed",
                     report.committees,
                     report.members,
                     report.members_linked,
                     report.reports,
+                    report.reports_about_bills,
                     report.deactivated_committees,
                     report.failed.len(),
                 );
@@ -2061,6 +2085,7 @@ async fn main() {
         Command::MergeJointSittings(cmd) => cmd.run(&store).await,
         Command::FixSessions(cmd) => cmd.run(&store).await,
         Command::FixBills(cmd) => cmd.run(&store).await,
+        Command::LinkCommitteeReports(cmd) => cmd.run(&store).await,
         Command::ParliamentTranscripts(cmd) => {
             let pipeline = IngestPipeline::new(scraper, store)
                 .with_dry_run(cmd.dry_run)
