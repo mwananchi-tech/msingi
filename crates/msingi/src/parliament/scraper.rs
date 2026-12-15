@@ -125,10 +125,38 @@ impl ParliamentScraper {
     }
 }
 
+/// The largest Hansard PDF read, in bytes.
+const MAX_HANSARD_BYTES: usize = 50 * 1024 * 1024;
+/// The largest other document read, in bytes. Committee reports are scans,
+/// and a long one runs past 50 MB.
+const MAX_DOCUMENT_BYTES: usize = 120 * 1024 * 1024;
+/// How long a document download may take. The client's 30 seconds suit
+/// pages, not a 100 MB scan.
+const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(300);
+
 impl ParliamentScraper {
+    /// Download a PDF from Parliament's own sites, such as a committee
+    /// report, at most 120 MB. Its text is the caller's to read: a scanned
+    /// report has none.
+    pub async fn fetch_document(&self, url: &str) -> Result<Vec<u8>, ScraperError> {
+        log::info!("Fetching Parliament document: {url}");
+        self.download(url, MAX_DOCUMENT_BYTES, DOCUMENT_TIMEOUT)
+            .await
+    }
+
     /// Download a Hansard PDF from Parliament's own sites, at most 50 MB.
     async fn get_pdf(&self, pdf_url: &str) -> Result<Vec<u8>, ScraperError> {
-        const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
+        self.download(pdf_url, MAX_HANSARD_BYTES, Duration::from_secs(30))
+            .await
+    }
+
+    /// Download a file from Parliament's own sites, at most `max_bytes`.
+    async fn download(
+        &self,
+        pdf_url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ScraperError> {
         let is_parliament = |url: &reqwest::Url| {
             url.scheme() == "https"
                 && url.host_str().is_some_and(|host| {
@@ -142,19 +170,25 @@ impl ParliamentScraper {
         if !is_parliament(&parsed) {
             return Err(ScraperError::NotParliamentPdf(pdf_url.to_owned()));
         }
-        let response = self.client.get(parsed).send().await?.error_for_status()?;
+        let response = self
+            .client
+            .get(parsed)
+            .timeout(timeout)
+            .send()
+            .await?
+            .error_for_status()?;
         if !is_parliament(response.url()) {
             return Err(ScraperError::NotParliamentPdf(response.url().to_string()));
         }
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_PDF_BYTES as u64)
+            .is_some_and(|length| length > max_bytes as u64)
         {
-            return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
+            return Err(ScraperError::PdfTooLarge(max_bytes));
         }
         let bytes = response.bytes().await?;
-        if bytes.len() > MAX_PDF_BYTES {
-            return Err(ScraperError::PdfTooLarge(MAX_PDF_BYTES));
+        if bytes.len() > max_bytes {
+            return Err(ScraperError::PdfTooLarge(max_bytes));
         }
         Ok(bytes.to_vec())
     }

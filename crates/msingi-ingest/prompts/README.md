@@ -10,6 +10,7 @@ prompt prose: `src/prompt.rs` embeds these files and fills them in.
 | `bill-appearance.md` | `bill_appearance_prompt` | `bill-mentions`: one bill's appearance in a sitting, with the whole transcript as context |
 | `bill-journey.md` | `bill_journey_prompt` | `bill-journeys`: a bill's whole legislative journey, one summary per bill |
 | `sitting.md` | `sitting_prompt` | `sittings`: a whole sitting |
+| `committee-report.md` | `report_prompt` in `committee_report_summary.rs` | `committee-reports`: one committee report about a bill, from its text layer or OCR |
 | `news-relevance.md` | `relevance_prompt` in `news.rs` | `news`: which candidate stories are about one bill or topic; the model replies with a JSON array of their numbers |
 
 ## Format

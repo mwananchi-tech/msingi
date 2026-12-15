@@ -85,6 +85,10 @@ on:
         description: "sittings"
         type: boolean
         default: true
+      committee_reports:
+        description: "committee-reports"
+        type: boolean
+        default: true
 
 concurrency:
   group: scheduled-enrichment
@@ -93,7 +97,7 @@ concurrency:
 jobs:
   enrich:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 360
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
@@ -118,6 +122,14 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.youtube
         run: python3 -m pip install --quiet --disable-pip-version-check yt-dlp
 
+      # The committee-reports target reads scanned reports with pdftoppm
+      # (poppler-utils) and tesseract. Only needed when it runs.
+      - name: Install OCR tools
+        if: github.event_name != 'workflow_dispatch' || inputs.committee_reports
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr poppler-utils
+
       - name: Run enrichment
         env:
           DATABASE_URL: ${{ secrets.ENRICH_DATABASE_URL }}
@@ -141,6 +153,7 @@ jobs:
           RUN_TOPICS: ${{ github.event_name != 'workflow_dispatch' || inputs.topics }}
           RUN_TOPIC_SPEAKERS: ${{ github.event_name != 'workflow_dispatch' || inputs.topic_speakers }}
           RUN_SITTINGS: ${{ github.event_name != 'workflow_dispatch' || inputs.sittings }}
+          RUN_COMMITTEE_REPORTS: ${{ github.event_name != 'workflow_dispatch' || inputs.committee_reports }}
           # Optional last-resort provider, tried after a target's own chain.
           FALLBACK_API_KEY: ${{ secrets.ENRICH_FALLBACK_LLM_API_KEY }}
           FALLBACK_URL: ${{ vars.ENRICH_FALLBACK_LLM_BASE_URL }}
@@ -150,8 +163,9 @@ jobs:
           LLM_SESSION_ID: ses-msingi-enrich-${{ github.run_id }}
           # Each summary target stops after this many minutes so one big
           # backlog cannot use the whole job; the rest waits for tomorrow.
-          # Six summary targets at 40 minutes plus youtube and news fit
-          # inside the 300 minute timeout.
+          # Seven summary targets at 40 minutes plus youtube and news fit
+          # inside the 360 minute timeout. committee-reports runs last: it
+          # OCRs scans, and only takes what time is left.
           ENRICH_TIME_BUDGET_MINS: ${{ vars.ENRICH_TIME_BUDGET_MINS || '40' }}
         run: |
           set -u
@@ -160,7 +174,7 @@ jobs:
             exit 0
           fi
           TARGETS=""
-          for target in youtube news bill-mentions bill-journeys bill-speakers topics topic-speakers sittings; do
+          for target in youtube news bill-mentions bill-journeys bill-speakers topics topic-speakers sittings committee-reports; do
             flag="RUN_$(echo "$target" | tr 'a-z-' 'A-Z_')"
             if [ "${!flag:-false}" = "true" ]; then
               TARGETS="$TARGETS $target"

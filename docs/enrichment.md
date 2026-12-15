@@ -50,7 +50,7 @@ The two slots enable a **hybrid split entirely through settings** — for exampl
 | `ENRICH_SECONDARY_LLM_BASE_URL` / `ENRICH_SECONDARY_LLM_MODEL` | `https://openrouter.ai/api/v1` / `particle-ai/particle-1:free,baidu/ernie-5.5-flash-preview:free,google/gemma-4-31b-it:free` |
 | `ENRICH_SECONDARY_TARGETS` | `topics topic-speakers bill-speakers bill-journeys` |
 
-`topics` also embeds full transcripts (~30–75K tokens at worst), so every secondary pick must carry a comfortably larger context — 1M for the particle and ernie models, 262K for gemma-4-31b. All three were quality-checked against a real pipeline-shaped prompt. OpenRouter's free-model slugs and their upstream capacity rotate over time — when a pick stops resolving or stays rate-limited, choose another from https://openrouter.ai/models and update the variable. Until the primary is configured, the run exits with a notice instead of failing. Targets run sequentially and idempotently, so a partial failure is retried by the next scheduled run. Each summary target gets 40 minutes by default (repository variable `ENRICH_TIME_BUDGET_MINS` overrides it), so one large backlog, such as the topics backfill, cannot use the whole 300 minute job and starve the targets after it.
+`topics` also embeds full transcripts (~30–75K tokens at worst), so every secondary pick must carry a comfortably larger context — 1M for the particle and ernie models, 262K for gemma-4-31b. All three were quality-checked against a real pipeline-shaped prompt. OpenRouter's free-model slugs and their upstream capacity rotate over time — when a pick stops resolving or stays rate-limited, choose another from https://openrouter.ai/models and update the variable. Until the primary is configured, the run exits with a notice instead of failing. Targets run sequentially and idempotently, so a partial failure is retried by the next scheduled run. Each summary target gets 40 minutes by default (repository variable `ENRICH_TIME_BUDGET_MINS` overrides it), so one large backlog, such as the topics backfill, cannot use the whole 360 minute job and starve the targets after it.
 
 ## The batch loop
 
@@ -88,6 +88,7 @@ This makes every target **idempotent**: re-running skips fresh summaries and reg
 | `bill-speakers` | One speaker's contributions to a bill debate | `SummaryContext` + that speaker's concatenated contributions | `bill_mention_speakers.summary` |
 | `topics` | One topic's appearance: all contributions across speakers | Full sitting transcript + the topic's section | `topics.summary` |
 | `topic-speakers` | One speaker's contributions to a topic | `SummaryContext` + that speaker's concatenated contributions | `topic_speakers.summary` |
+| `committee-reports` | One committee report about a bill: what the committee considered, whom it heard, its findings and its recommendation. See [Committee reports](#the-committee-reports-target) | The report's text layer, or OCR of its first 80 pages | `committee_reports.summary` |
 | `sittings` | Full structured summary of a sitting | Full transcript + existing non-AI summary for reference | `sittings.generated_summary` |
 | `youtube` | **No LLM.** Links each sitting to its archived Parliament live stream and stores the stream's auto-generated transcript | — | `sittings.youtube_url`, `sittings.youtube_transcript` |
 | `standings` | **No LLM.** Re-reads every member profile for the "Not currently serving" banner and records why service ended (deceased, resigned, recalled, term ended) with the date and citation | — | `members.standing_end`, `members.standing_ended_on`, `members.standing_note`, `members.standing_source_url` |
@@ -105,6 +106,41 @@ The sitting summary prompt asks for fixed markdown sections (Bills and Legislati
 `transcript_to_text` renders a sitting's stored `raw_json` (camelCase keys) into `[Speaker]: content` lines under `##` section / `###` subsection headings; appearance-level prompts ship the whole transcript and tell the model to focus on one section.
 
 Bill and topic summaries are also searchable. Migration 0036 gives `bills` and `topics` a generated `summary_search_vector` column with a GIN index on each. It uses the unstemmed `simple` configuration: English stemming turns "housing" into "hous", which matches "House" in nearly every summary. Postgres recomputes it whenever enrichment writes a summary, so no target writes it. Bunge Hub's search reads it, and ranks title matches above matches only a summary makes.
+
+## The committee-reports target
+
+Summarises the committee reports that are about a bill we hold (#223), newest
+first, so a bill page can say what the committee found and recommended
+without anyone opening a 100-page PDF.
+
+Most reports are scans. In a sample of twenty reports about bills, nineteen
+had no text layer (Canon and HP scanner output, 6 to 57 MB each). So a report
+is read in two ways:
+
+1. Its text layer, through the same extractor as the Hansard PDFs, when every
+   page has text.
+2. Otherwise OCR: `pdftoppm` renders the first 80 pages at 200 dpi and
+   `tesseract` reads each one, about 1.5 seconds a page. The report's body
+   (foreword, submissions, findings, recommendations) comes first, and the
+   annexes after it are minutes, adoption lists and memoranda, so the cap
+   keeps what matters and bounds a report to a few minutes.
+
+The text is cut at 300,000 characters. The prompt
+(`prompts/committee-report.md`) says when the text came from OCR, so the model
+does not repeat misread figures, and when pages were left out.
+`summary_input_hash` is the md5 of the text sent.
+
+A report that cannot be read is skipped with a reason in
+`summary_skip_reason` (`unreadable`, `too_large` over 120 MB, `not_found`,
+`not_parliament`) and `summary_checked_at` keeps it out of the next 30 days of
+runs. A network error or a failed model call records nothing, so the next run
+tries again. Without `pdftoppm`, `pdfinfo` or `tesseract` installed the target
+fails at its first scanned report rather than skipping every report;
+`enrich.yml` installs `poppler-utils` and `tesseract-ocr`, and runs this
+target last, since OCR is slow and should only take the time left.
+
+Skips count as progress for the batch guard, so a run of unreadable reports
+does not look like a failing provider.
 
 ## The youtube target (no LLM)
 

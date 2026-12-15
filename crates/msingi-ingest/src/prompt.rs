@@ -11,7 +11,7 @@
 //! optional lines are written.
 
 /// Every template, by name. The name is the file's name without `.md`.
-const TEMPLATES: [(&str, &str); 6] = [
+const TEMPLATES: [(&str, &str); 7] = [
     (
         "member-contribution",
         include_str!("../prompts/member-contribution.md"),
@@ -29,6 +29,10 @@ const TEMPLATES: [(&str, &str); 6] = [
     (
         "news-relevance",
         include_str!("../prompts/news-relevance.md"),
+    ),
+    (
+        "committee-report",
+        include_str!("../prompts/committee-report.md"),
     ),
 ];
 

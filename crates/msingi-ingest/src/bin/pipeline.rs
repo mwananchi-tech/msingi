@@ -768,6 +768,9 @@ impl EnrichCmd {
         match self.target {
             EnrichTarget::BillMentions => self.run_bill_mentions(store, summarizer, metrics).await,
             EnrichTarget::BillJourneys => self.run_bill_journeys(store, summarizer, metrics).await,
+            EnrichTarget::CommitteeReports => {
+                self.run_committee_reports(store, summarizer, metrics).await
+            }
             EnrichTarget::BillSpeakers => self.run_bill_speakers(store, summarizer, metrics).await,
             EnrichTarget::Topics => self.run_topics(store, summarizer, metrics).await,
             EnrichTarget::TopicSpeakers => {
@@ -928,6 +931,160 @@ impl EnrichCmd {
             }
         }
         log::info!("bill-journeys complete: {total} summaries written");
+    }
+
+    /// Summarize each committee report about a bill into
+    /// `committee_reports.summary` (#223). Most reports are scans, read by
+    /// OCR; one that cannot be read is skipped for 30 days with its reason.
+    async fn run_committee_reports(
+        &self,
+        store: &PostgresStore,
+        summarizer: &dyn Summarizer,
+        metrics: &dyn MetricsSink,
+    ) {
+        use msingi::parliament::{ParliamentScraper, ScraperError};
+        use msingi_ingest::committee_report_summary::{
+            ReportTextError, read_report, report_prompt,
+        };
+
+        /// What became of one report.
+        enum Outcome {
+            Written,
+            Skipped(&'static str, String),
+            Failed(String),
+            /// OCR tools are missing: stop the target.
+            Fatal(String),
+        }
+
+        let scraper = match ParliamentScraper::new() {
+            Ok(scraper) => scraper,
+            Err(error) => {
+                log::error!("committee-reports: could not build the scraper: {error}");
+                self.target_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        };
+        let (mut written, mut skipped) = (0u64, 0u64);
+        let mut guard = BatchGuard::new(self.time_budget());
+        'batches: loop {
+            let Some(pending) = self
+                .fetch_pending("committee-reports", || {
+                    store.pending_report_summaries(self.batch)
+                })
+                .await
+            else {
+                break;
+            };
+            if pending.is_empty() {
+                break;
+            }
+            let done_before = written + skipped;
+            for chunk in pending.chunks(self.concurrency) {
+                let tasks: Vec<_> = chunk
+                    .iter()
+                    .map(|report| {
+                        let scraper = &scraper;
+                        async move {
+                            log::info!("committee-report start: {}", report.title);
+                            let pdf = match scraper.fetch_document(&report.url).await {
+                                Ok(pdf) => pdf,
+                                Err(ScraperError::PdfTooLarge(_)) => {
+                                    return Outcome::Skipped("too_large", String::new());
+                                }
+                                Err(ScraperError::NotParliamentPdf(url)) => {
+                                    return Outcome::Skipped("not_parliament", url);
+                                }
+                                Err(ScraperError::HttpError(error))
+                                    if error.status().is_some_and(|s| {
+                                        s == reqwest::StatusCode::NOT_FOUND
+                                            || s == reqwest::StatusCode::GONE
+                                    }) =>
+                                {
+                                    return Outcome::Skipped("not_found", error.to_string());
+                                }
+                                Err(error) => return Outcome::Failed(error.to_string()),
+                            };
+                            let text = match read_report(pdf).await {
+                                Ok(text) => text,
+                                Err(ReportTextError::Unreadable(why)) => {
+                                    return Outcome::Skipped("unreadable", why);
+                                }
+                                Err(error @ ReportTextError::ToolMissing(_)) => {
+                                    return Outcome::Fatal(error.to_string());
+                                }
+                                Err(error) => return Outcome::Failed(error.to_string()),
+                            };
+                            let prompt = report_prompt(report, &text);
+                            match summarizer.summarize(&prompt).await {
+                                Ok(summary) => match store
+                                    .store_report_summary(
+                                        report.report_id,
+                                        &summary,
+                                        &self.model,
+                                        &text.text,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => Outcome::Written,
+                                    Err(error) => Outcome::Failed(error.to_string()),
+                                },
+                                Err(error) => Outcome::Failed(error.to_string()),
+                            }
+                        }
+                    })
+                    .collect();
+                let outcomes = future::join_all(tasks).await;
+                for (report, outcome) in chunk.iter().zip(outcomes) {
+                    match outcome {
+                        Outcome::Written => {
+                            written += 1;
+                            metrics.counter(
+                                "summaries_written",
+                                1,
+                                &[("target", "committee-reports"), ("model", &self.model)],
+                            );
+                            log::info!("committee-report done: {}", report.title);
+                        }
+                        Outcome::Skipped(reason, detail) => {
+                            skipped += 1;
+                            log::warn!(
+                                "committee-report skipped ({reason}): {} {detail}",
+                                report.title
+                            );
+                            if let Err(error) =
+                                store.skip_report_summary(report.report_id, reason).await
+                            {
+                                log::warn!("committee-report: could not record the skip: {error}");
+                            }
+                        }
+                        Outcome::Failed(error) => {
+                            metrics.counter(
+                                "summary_failures",
+                                1,
+                                &[("target", "committee-reports")],
+                            );
+                            log::warn!("committee-report failed ({}): {error}", report.title);
+                        }
+                        Outcome::Fatal(error) => {
+                            log::error!("committee-reports: {error}");
+                            self.target_failed
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            break 'batches;
+                        }
+                    }
+                }
+            }
+            metrics.flush().await;
+            log::info!("committee-reports: {written} written, {skipped} skipped so far");
+            if let Some(reason) = guard.after_batch(written + skipped - done_before) {
+                self.stopped_early("committee-reports", &reason);
+                break;
+            }
+        }
+        log::info!(
+            "committee-reports complete: {written} summaries written, {skipped} report(s) skipped"
+        );
     }
 
     /// Summarize one speaker's contributions to a bill debate into
@@ -1892,6 +2049,7 @@ impl EnrichCmd {
 enum EnrichTarget {
     BillMentions,
     BillJourneys,
+    CommitteeReports,
     BillSpeakers,
     Topics,
     TopicSpeakers,
@@ -1913,6 +2071,7 @@ impl Display for EnrichTarget {
         match self {
             Self::BillMentions => write!(f, "bill-mentions"),
             Self::BillJourneys => write!(f, "bill-journeys"),
+            Self::CommitteeReports => write!(f, "committee-reports"),
             Self::BillSpeakers => write!(f, "bill-speakers"),
             Self::Topics => write!(f, "topics"),
             Self::TopicSpeakers => write!(f, "topic-speakers"),
