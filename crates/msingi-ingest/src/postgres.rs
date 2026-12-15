@@ -86,6 +86,9 @@ const BILL_IDENTITY_MIGRATION: &str = include_str!("../migrations/0037_bill_iden
 #[cfg(test)]
 const COMMITTEE_REPORT_BILLS_MIGRATION: &str =
     include_str!("../migrations/0038_committee_report_bills.sql");
+#[cfg(test)]
+const COMMITTEE_REPORT_SUMMARIES_MIGRATION: &str =
+    include_str!("../migrations/0039_committee_report_summaries.sql");
 
 /// id, name, bill_number, year, kenya_law_work, first debate
 type HeldBillRow = (
@@ -322,6 +325,8 @@ const MIGRATIONS: &str = concat!(
     include_str!("../migrations/0037_bill_identity.sql"),
     "\n",
     include_str!("../migrations/0038_committee_report_bills.sql"),
+    "\n",
+    include_str!("../migrations/0039_committee_report_summaries.sql"),
 );
 
 const UPDATE_SITTING_SQL: &str = r#"
@@ -571,6 +576,105 @@ impl PostgresStore {
             .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Committee reports about a bill that have no summary yet, newest
+    /// first. A report skipped as unreadable waits 30 days before it is
+    /// fetched again.
+    pub async fn pending_report_summaries(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<crate::committee_report_summary::PendingReportSummary>> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                String,
+                Option<NaiveDate>,
+                String,
+                Option<String>,
+                String,
+            ),
+        >(
+            r#"
+            SELECT r.id, r.title, r.url, r.uploaded_month, c.name, c.house, b.name
+            FROM committee_reports r
+            JOIN committees c ON c.id = r.committee_id
+            JOIN bills b ON b.id = r.bill_id
+            WHERE r.active
+              AND r.summary IS NULL
+              AND (r.summary_checked_at IS NULL
+                   OR r.summary_checked_at < now() - interval '30 days')
+            ORDER BY r.uploaded_month DESC NULLS LAST, r.id
+            LIMIT $1
+            "#,
+        )
+        .persistent(false)
+        .bind(limit as i32)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(report_id, title, url, uploaded_month, committee, house, bill)| {
+                    crate::committee_report_summary::PendingReportSummary {
+                        report_id,
+                        title,
+                        url,
+                        uploaded_month,
+                        committee,
+                        house,
+                        bill,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Store a report's summary, with a hash of the text it was written from.
+    pub async fn store_report_summary(
+        &self,
+        report_id: Uuid,
+        summary: &str,
+        model: &str,
+        text: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE committee_reports SET
+                summary = $1, summary_model = $2, summary_input_hash = md5($3),
+                summary_generated_at = now(), summary_checked_at = now(),
+                summary_skip_reason = NULL
+            WHERE id = $4
+            "#,
+        )
+        .persistent(false)
+        .bind(summary)
+        .bind(model)
+        .bind(text)
+        .bind(report_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record that a report could not be read, and why, so it waits 30
+    /// days before the next try.
+    pub async fn skip_report_summary(&self, report_id: Uuid, reason: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE committee_reports
+            SET summary_checked_at = now(), summary_skip_reason = $1
+            WHERE id = $2
+            "#,
+        )
+        .persistent(false)
+        .bind(reason)
+        .bind(report_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -4265,7 +4369,8 @@ async fn move_mentions_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Res
 mod tests {
     use super::{
         BILL_DOCUMENT_MIGRATION, BILL_IDENTITY_MIGRATION, BILL_NAME_MIGRATION,
-        BILL_STAGE_MIGRATION, COMMITTEE_REPORT_BILLS_MIGRATION, COMMITTEES_MIGRATION,
+        BILL_STAGE_MIGRATION, COMMITTEE_REPORT_BILLS_MIGRATION,
+        COMMITTEE_REPORT_SUMMARIES_MIGRATION, COMMITTEES_MIGRATION,
         DERIVED_RECONCILIATION_MIGRATION, FIND_CANONICAL_MEMBER_SQL,
         FIND_MEMBER_SOURCE_BY_EXTERNAL_KEY_SQL, FIND_MEMBER_SOURCE_BY_URL_SQL,
         INGESTION_RUN_ACCOUNTING_MIGRATION, INSERT_MEMBER_SOURCE_SQL, INSERT_SITTING_SQL,
@@ -4343,7 +4448,31 @@ mod tests {
         assert!(summary_search_position < bill_identity_position);
         let report_bills_position = MIGRATIONS.find(COMMITTEE_REPORT_BILLS_MIGRATION).unwrap();
         assert!(bill_identity_position < report_bills_position);
-        assert!(MIGRATIONS.ends_with(COMMITTEE_REPORT_BILLS_MIGRATION));
+        let report_summaries_position = MIGRATIONS
+            .find(COMMITTEE_REPORT_SUMMARIES_MIGRATION)
+            .unwrap();
+        assert!(report_bills_position < report_summaries_position);
+        assert!(MIGRATIONS.ends_with(COMMITTEE_REPORT_SUMMARIES_MIGRATION));
+    }
+
+    #[test]
+    fn committee_report_summaries_migration_is_additive() {
+        let sql = COMMITTEE_REPORT_SUMMARIES_MIGRATION;
+        for column in [
+            "summary ",
+            "summary_model",
+            "summary_input_hash",
+            "summary_generated_at",
+            "summary_checked_at",
+            "summary_skip_reason",
+        ] {
+            assert!(
+                sql.contains(&format!("ADD COLUMN IF NOT EXISTS {column}")),
+                "{column}"
+            );
+        }
+        assert!(!sql.contains("DROP "));
+        assert!(!sql.contains("DELETE FROM"));
     }
 
     #[test]
