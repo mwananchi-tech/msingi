@@ -363,6 +363,7 @@ impl ChatCompletionsSummarizer {
                     endpoint.chain.model(model_idx).to_owned(),
                 )
             };
+            let started = Instant::now();
             match self
                 .complete_with_model(&url, api_key.as_deref(), &model, prompt)
                 .await
@@ -374,6 +375,12 @@ impl ChatCompletionsSummarizer {
                     return Ok(content);
                 }
                 Err(error) => {
+                    // A model that stalls can hold a call for minutes before
+                    // the next one is tried; say so, or the time is invisible.
+                    log::warn!(
+                        "model {model} failed after {}s, trying the next: {error}",
+                        started.elapsed().as_secs()
+                    );
                     if let Some(metrics) = &self.metrics {
                         metrics.counter("llm_model_fallbacks", 1, &[("model", &model)]);
                     }

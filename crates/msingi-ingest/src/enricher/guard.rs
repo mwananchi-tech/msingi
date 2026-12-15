@@ -61,6 +61,20 @@ impl BatchGuard {
         }
     }
 
+    /// Whether the time budget is used up, without recording a batch. For
+    /// targets whose items take minutes each, checked between items so one
+    /// batch cannot run far past the budget.
+    pub fn budget_used(&self) -> Option<StopReason> {
+        self.budget_used_at(Instant::now())
+    }
+
+    fn budget_used_at(&self, now: Instant) -> Option<StopReason> {
+        let budget = self.budget?;
+        (now.duration_since(self.started) >= budget).then_some(StopReason::BudgetUsed {
+            minutes: budget.as_secs() / 60,
+        })
+    }
+
     /// Record a finished batch and how many summaries it wrote. Returns why
     /// the loop should stop, if it should.
     pub fn after_batch(&mut self, written: u64) -> Option<StopReason> {
@@ -78,14 +92,7 @@ impl BatchGuard {
                 batches: self.empty_batches,
             });
         }
-        if let Some(budget) = self.budget
-            && now.duration_since(self.started) >= budget
-        {
-            return Some(StopReason::BudgetUsed {
-                minutes: budget.as_secs() / 60,
-            });
-        }
-        None
+        self.budget_used_at(now)
     }
 }
 
@@ -189,5 +196,17 @@ mod tests {
             guard.after_batch_at(10, start + Duration::from_secs(40 * 60)),
             Some(StopReason::BudgetUsed { minutes: 40 })
         );
+    }
+
+    #[test]
+    fn budget_used_is_checked_without_recording_a_batch() {
+        let t0 = Instant::now();
+        let guard = BatchGuard::started_at(t0, Some(Duration::from_secs(60)));
+        assert_eq!(guard.budget_used_at(t0 + Duration::from_secs(59)), None);
+        assert_eq!(
+            guard.budget_used_at(t0 + Duration::from_secs(60)),
+            Some(StopReason::BudgetUsed { minutes: 1 })
+        );
+        assert_eq!(BatchGuard::started_at(t0, None).budget_used_at(t0), None);
     }
 }
