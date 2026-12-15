@@ -987,6 +987,7 @@ impl EnrichCmd {
                         let scraper = &scraper;
                         async move {
                             log::info!("committee-report start: {}", report.title);
+                            let started = std::time::Instant::now();
                             let pdf = match scraper.fetch_document(&report.url).await {
                                 Ok(pdf) => pdf,
                                 Err(ScraperError::PdfTooLarge(_)) => {
@@ -1015,8 +1016,23 @@ impl EnrichCmd {
                                 }
                                 Err(error) => return Outcome::Failed(error.to_string()),
                             };
+                            log::info!(
+                                "committee-report read: {} characters by {}{} in {}s, {}",
+                                text.text.chars().count(),
+                                if text.ocr { "OCR" } else { "text layer" },
+                                if text.truncated { " (cut)" } else { "" },
+                                started.elapsed().as_secs(),
+                                report.title
+                            );
+                            let asked = std::time::Instant::now();
                             let prompt = report_prompt(report, &text);
-                            match summarizer.summarize(&prompt).await {
+                            let summary = summarizer.summarize(&prompt).await;
+                            log::info!(
+                                "committee-report model answered in {}s: {}",
+                                asked.elapsed().as_secs(),
+                                report.title
+                            );
+                            match summary {
                                 Ok(summary) => match store
                                     .store_report_summary(
                                         report.report_id,
@@ -1073,6 +1089,13 @@ impl EnrichCmd {
                             break 'batches;
                         }
                     }
+                }
+                // A report takes minutes, so a batch of ten can run far past
+                // the budget; check it after every chunk.
+                if let Some(reason) = guard.budget_used() {
+                    metrics.flush().await;
+                    self.stopped_early("committee-reports", &reason);
+                    break 'batches;
                 }
             }
             metrics.flush().await;
