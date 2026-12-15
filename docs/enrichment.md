@@ -88,7 +88,7 @@ This makes every target **idempotent**: re-running skips fresh summaries and reg
 | `bill-speakers` | One speaker's contributions to a bill debate | `SummaryContext` + that speaker's concatenated contributions | `bill_mention_speakers.summary` |
 | `topics` | One topic's appearance: all contributions across speakers | Full sitting transcript + the topic's section | `topics.summary` |
 | `topic-speakers` | One speaker's contributions to a topic | `SummaryContext` + that speaker's concatenated contributions | `topic_speakers.summary` |
-| `committee-reports` | One committee report about a bill: what the committee considered, whom it heard, its findings and its recommendation. See [Committee reports](#the-committee-reports-target) | The report's text layer, or OCR of its first 80 pages | `committee_reports.summary` |
+| `committee-reports` | One committee report about a bill: what the committee considered, whom it heard, its findings and its recommendation. See [Committee reports](#the-committee-reports-target) | The first 80 pages: each page's text layer, or OCR where a page has none | `committee_reports.summary` |
 | `sittings` | Full structured summary of a sitting | Full transcript + existing non-AI summary for reference | `sittings.generated_summary` |
 | `youtube` | **No LLM.** Links each sitting to its archived Parliament live stream and stores the stream's auto-generated transcript | — | `sittings.youtube_url`, `sittings.youtube_transcript` |
 | `standings` | **No LLM.** Re-reads every member profile for the "Not currently serving" banner and records why service ended (deceased, resigned, recalled, term ended) with the date and citation | — | `members.standing_end`, `members.standing_ended_on`, `members.standing_note`, `members.standing_source_url` |
@@ -114,16 +114,21 @@ first, so a bill page can say what the committee found and recommended
 without anyone opening a 100-page PDF.
 
 Most reports are scans. In a sample of twenty reports about bills, nineteen
-had no text layer (Canon and HP scanner output, 6 to 57 MB each). So a report
-is read in two ways:
+had no text layer (Canon and HP scanner output, 6 to 57 MB each). Others have
+one, and some are long: the report on the Basic Education Bill, 2026 runs to
+1,232 pages. So only the first 80 pages are read, one page at a time:
 
-1. Its text layer, through the same extractor as the Hansard PDFs, when every
-   page has text.
-2. Otherwise OCR: `pdftoppm` renders the first 80 pages at 200 dpi and
-   `tesseract` reads each one, about 1.5 seconds a page. The report's body
-   (foreword, submissions, findings, recommendations) comes first, and the
-   annexes after it are minutes, adoption lists and memoranda, so the cap
-   keeps what matters and bounds a report to a few minutes.
+1. `pdftotext` reads each page's text layer, a fraction of a second for all
+   80.
+2. A page with fewer than 200 characters is rendered at 200 dpi with
+   `pdftoppm` and read with `tesseract`, about 1.5 seconds a page.
+
+The report's body (foreword, submissions, findings, recommendations) comes
+first, and the annexes after it are minutes, adoption lists and memoranda, so
+the cap keeps what matters and bounds a report to a few minutes. The first
+version handed a text-layer report whole to the Hansard extractor, which spent
+most of an hour on the 1,232 pages; reading page by page keeps the cap for
+every report.
 
 The text is cut at 300,000 characters. The prompt
 (`prompts/committee-report.md`) says when the text came from OCR, so the model
@@ -134,7 +139,7 @@ A report that cannot be read is skipped with a reason in
 `summary_skip_reason` (`unreadable`, `too_large` over 120 MB, `not_found`,
 `not_parliament`) and `summary_checked_at` keeps it out of the next 30 days of
 runs. A network error or a failed model call records nothing, so the next run
-tries again. Without `pdftoppm`, `pdfinfo` or `tesseract` installed the target
+tries again. Without `pdftotext`, `pdftoppm`, `pdfinfo` or `tesseract` installed the target
 fails at its first scanned report rather than skipping every report;
 `enrich.yml` installs `poppler-utils` and `tesseract-ocr`, and runs this
 target last, since OCR is slow and should only take the time left.
