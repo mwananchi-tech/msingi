@@ -2,16 +2,18 @@
 //! summarises it (#223).
 //!
 //! Committee reports are mostly scans: in a sample of twenty reports about
-//! bills, nineteen had no text layer. A report's text layer is read when it
-//! has one; otherwise its first [`OCR_PAGE_LIMIT`] pages are rendered with
-//! `pdftoppm` and read with `tesseract`. Both come from poppler-utils and
-//! tesseract-ocr, which the enrich job installs.
+//! bills, nineteen had no text layer. Others have one, and some are long: the
+//! report on the Basic Education Bill, 2026 runs to 1,232 pages. So only the
+//! first [`PAGE_LIMIT`] pages are read. `pdftotext` reads each page's text
+//! layer, and a page with little or no text is rendered with `pdftoppm` and
+//! read with `tesseract`. All three come from poppler-utils and tesseract-ocr,
+//! which the enrich job installs.
 //!
 //! The page cap keeps one report to a few minutes. A report's body (the
 //! foreword, the submissions, the findings and the recommendations) comes
 //! first; the annexes after it are minutes, adoption lists and memoranda.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::NaiveDate;
 use tokio::process::Command;
@@ -19,13 +21,16 @@ use uuid::Uuid;
 
 use crate::prompt::render;
 
-/// The most pages read by OCR from one report.
-pub const OCR_PAGE_LIMIT: u32 = 80;
-/// The most characters of a report sent to the model. About 80 scanned
-/// pages; a text layer longer than this is cut, and the prompt says so.
+/// The most pages read from one report.
+pub const PAGE_LIMIT: u32 = 80;
+/// The most characters of a report sent to the model; the prompt says when
+/// the text was cut.
 pub const TEXT_CHAR_LIMIT: usize = 300_000;
-/// Fewer characters than this per page read means the OCR found no text.
-const MIN_CHARS_PER_PAGE: usize = 200;
+/// A page whose text layer has fewer characters than this is read by OCR.
+const MIN_PAGE_CHARS: usize = 200;
+/// Fewer characters than this in the whole report means there is nothing to
+/// summarise.
+const MIN_REPORT_CHARS: usize = 1_000;
 
 /// A committee report linked to a bill, waiting for a summary.
 #[derive(Debug, Clone)]
@@ -43,7 +48,7 @@ pub struct PendingReportSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportText {
     pub text: String,
-    /// Whether the text came from OCR rather than the PDF's own text layer.
+    /// Whether any page was read by OCR rather than from the text layer.
     pub ocr: bool,
     /// Whether pages or characters were left out.
     pub truncated: bool,
@@ -52,11 +57,12 @@ pub struct ReportText {
 /// Why a report's text could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ReportTextError {
-    /// `pdftoppm`, `pdfinfo` or `tesseract` is not installed. The run fails:
+    /// `pdftotext`, `pdftoppm`, `pdfinfo` or `tesseract` is not installed. The run fails:
     /// every report would be skipped otherwise.
     #[error("{0} is not installed; install poppler-utils and tesseract-ocr")]
     ToolMissing(&'static str),
-    /// The PDF has no text and OCR found none either. Recorded as a skip.
+    /// The PDF has no text and OCR found too little either. Recorded as a
+    /// skip.
     #[error("no readable text: {0}")]
     Unreadable(String),
     #[error("could not run {tool}: {source}")]
@@ -67,90 +73,103 @@ pub enum ReportTextError {
     },
 }
 
-/// The text of a report PDF: its text layer, or OCR of its first pages.
+/// The text of a report PDF's first [`PAGE_LIMIT`] pages: each page's text
+/// layer, or OCR where a page has none.
 pub async fn read_report(pdf: Vec<u8>) -> Result<ReportText, ReportTextError> {
-    match msingi::hansard_pdf::extract_text(pdf.clone()).await {
-        Ok(text) => {
-            let (text, cut) = cap_text(text);
-            Ok(ReportText {
-                text,
-                ocr: false,
-                truncated: cut,
-            })
-        }
-        Err(_) => ocr(pdf).await,
-    }
-}
-
-/// Render the first pages of `pdf` and read them with tesseract.
-async fn ocr(pdf: Vec<u8>) -> Result<ReportText, ReportTextError> {
     let dir = std::env::temp_dir().join(format!("msingi-report-{}", Uuid::new_v4()));
-    let result = ocr_in(&dir, pdf).await;
+    let result = read_in(&dir, pdf).await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     result
 }
 
-async fn ocr_in(dir: &Path, pdf: Vec<u8>) -> Result<ReportText, ReportTextError> {
+async fn read_in(dir: &Path, pdf: Vec<u8>) -> Result<ReportText, ReportTextError> {
     let io = |tool| move |source| ReportTextError::Io { tool, source };
     tokio::fs::create_dir_all(dir).await.map_err(io("mkdir"))?;
     let file = dir.join("report.pdf");
     tokio::fs::write(&file, pdf).await.map_err(io("write"))?;
 
     let pages = page_count(&file).await?;
-    let last = pages.min(OCR_PAGE_LIMIT);
+    let last = pages.min(PAGE_LIMIT);
     if last == 0 {
         return Err(ReportTextError::Unreadable("the PDF has no pages".into()));
     }
-    let status = run(
-        "pdftoppm",
-        Command::new("pdftoppm")
-            .args(["-r", "200", "-gray", "-png", "-f", "1", "-l"])
+    let layer = run(
+        "pdftotext",
+        Command::new("pdftotext")
+            .args(["-f", "1", "-l"])
             .arg(last.to_string())
             .arg(&file)
-            .arg(dir.join("page")),
+            .arg("-"),
     )
     .await?;
-    if !status.status.success() {
-        return Err(ReportTextError::Unreadable(format!(
-            "pdftoppm failed: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
-        )));
-    }
+    let layer = String::from_utf8_lossy(&layer.stdout).into_owned();
+    let mut texts = split_pages(&layer, last as usize);
 
-    let mut images: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(io("read_dir"))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
-        .collect();
-    // pdftoppm pads page numbers to one width, so names sort in page order.
-    images.sort();
-
-    let mut text = String::new();
-    for image in &images {
-        let output = run(
-            "tesseract",
-            Command::new("tesseract").arg(image).arg("stdout"),
+    let mut ocr = false;
+    for (index, text) in texts.iter_mut().enumerate() {
+        if text.trim().chars().count() >= MIN_PAGE_CHARS {
+            continue;
+        }
+        let page = (index + 1).to_string();
+        let image = dir.join(format!("page-{page}"));
+        let rendered = run(
+            "pdftoppm",
+            Command::new("pdftoppm")
+                .args(["-r", "200", "-gray", "-png", "-singlefile", "-f"])
+                .arg(&page)
+                .arg("-l")
+                .arg(&page)
+                .arg(&file)
+                .arg(&image),
         )
         .await?;
-        if output.status.success() {
-            text.push_str(String::from_utf8_lossy(&output.stdout).trim());
-            text.push_str("\n\n");
+        let png = image.with_extension("png");
+        if !rendered.status.success() {
+            continue;
         }
-        let _ = tokio::fs::remove_file(image).await;
+        let read = run(
+            "tesseract",
+            Command::new("tesseract").arg(&png).arg("stdout"),
+        )
+        .await?;
+        let _ = tokio::fs::remove_file(&png).await;
+        let found = String::from_utf8_lossy(&read.stdout).trim().to_owned();
+        if read.status.success() && found.chars().count() > text.trim().chars().count() {
+            *text = found;
+            ocr = true;
+        }
     }
-    if text.trim().len() < MIN_CHARS_PER_PAGE * images.len().max(1) / 4 {
+
+    let text = texts
+        .iter()
+        .map(|page| page.trim())
+        .filter(|page| !page.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if text.chars().count() < MIN_REPORT_CHARS {
         return Err(ReportTextError::Unreadable(format!(
-            "OCR found {} characters on {} page(s)",
-            text.trim().len(),
-            images.len()
+            "{} characters on {last} page(s)",
+            text.chars().count()
         )));
     }
     let (text, cut) = cap_text(text);
     Ok(ReportText {
         text,
-        ocr: true,
+        ocr,
         truncated: cut || pages > last,
     })
+}
+
+/// `pdftotext` output split into `pages` pages at its form feeds, padded
+/// with empty pages if it printed fewer.
+fn split_pages(layer: &str, pages: usize) -> Vec<String> {
+    let mut texts: Vec<String> = layer
+        .split('\u{c}')
+        .take(pages)
+        .map(str::to_owned)
+        .collect();
+    texts.resize(pages, String::new());
+    texts
 }
 
 /// The page count `pdfinfo` reports.
@@ -287,6 +306,15 @@ mod tests {
         let (long, cut) = cap_text("é".repeat(TEXT_CHAR_LIMIT + 5));
         assert!(cut);
         assert_eq!(long.chars().count(), TEXT_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn pdftotext_output_is_split_into_pages() {
+        // pdftotext ends every page with a form feed, so the last split is
+        // empty; a scanned page has no text at all.
+        let pages = split_pages("Foreword\u{c}\u{c}Findings\u{c}", 3);
+        assert_eq!(pages, vec!["Foreword", "", "Findings"]);
+        assert_eq!(split_pages("Only page\u{c}", 2), vec!["Only page", ""]);
     }
 
     #[test]
