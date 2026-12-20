@@ -2172,7 +2172,7 @@ dependencies = [
  "futures",
  "log",
  "msingi",
- "quick-xml",
+ "quick-xml 0.42.0",
  "regex",
  "reqwest 0.13.5",
  "scraper",
@@ -2347,7 +2347,7 @@ dependencies = [
  "itertools",
  "parking_lot",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.39.4",
  "rand 0.10.4",
  "reqwest 0.12.28",
  "ring",
@@ -3285,6 +3285,15 @@ checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
 dependencies = [
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
